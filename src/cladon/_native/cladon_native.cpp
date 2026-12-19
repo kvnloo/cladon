@@ -714,7 +714,7 @@ int cladon_run_msa(
         if (is_full_e) {
             if (em_slot[e] >= 0 && (!em_shared[em_slot[e]].s_emb.empty() || !em_shared[em_slot[e]].s_pssm.empty())) {
                 sh_ptr = &em_shared[em_slot[e]];
-            } else if (N <= 256 && (ch_active[2] || ch_active[3])) {
+            } else if (ch_active[2] || ch_active[3]) {
                 build_shared_edge_channels(
                     Lu, Lv,
                     zperp_f32 ? (zperp_f32 + (size_t)su * D_emb) : nullptr,
@@ -748,7 +748,7 @@ int cladon_run_msa(
 
         float b1 = 1.0f, b2 = 1.0f;
         SparsePost sp;
-        if (N <= 256 && is_full_e) {
+        if (is_full_e) {
             SparsePost sp1 = eval_bin(tb_near, b1);
             SparsePost sp2 = eval_bin(tb_far, b2);
             // Calibrated log-evidence mixture over divergence scales using KA-scaled Pair-HMM logZ(t_k).

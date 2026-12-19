@@ -2,6 +2,12 @@
 
 All notable changes to CLADON. Benchmarks are in the [README](README.md).
 
+## v1.2.3 — 2026-12-19
+
+- **Unified two-scale Pair-HMM scoring at all dataset sizes.** Removed the arbitrary N <= 256 gate in `src/cladon/_native/cladon_native.cpp` so all pairs with Lu * Lv <= 4,000,000 use the unified two-scale log-evidence Pair-HMM mixture (reusing shared edge channels across both passes). Eliminates the scoring discontinuity above N = 256 (DNA half-length fragments at N = 262 improve from 0.9809 to 1.0000 with 33% fewer columns; N = 600 DNA indels gain +9.08 percentage points with 41% fewer columns; N = 1,000 protein recall gains +14.24 percentage points; N <= 256 remains bit-identical). Tradeoff: roughly 1.7–1.8x Step-2 runtime on N > 256 full pairs. Added regression test `tests/test_n256_scoring_cliff.py`.
+- **Empty FASTA headers.** Handled bare and whitespace-only FASTA headers in `parse_fasta` (#5, @birnayt).
+- **Citation metadata.** Restored `cff-version: 1.2.0` and updated package version/date in `CITATION.cff`.
+
 ## v1.2.2 — 2026-12-19
 
 - Separated explicit alignment gaps (`-`, `.` -> `S`) from ambiguous/missing characters (`N`, `X`, `?`, IUPAC -> `S + 1`) so indel CTMC scoring treats sequencing-dropout masks as missing rather than biological deletions (#3, @birnayt).

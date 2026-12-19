@@ -6,7 +6,7 @@ https://github.com/user-attachments/assets/4937bf23-dbb5-40a0-aa81-c444e52279b3
 
 **Structure-aware multiple sequence alignment and maximum-likelihood phylogenetic tree inference with no dataset-specific tuning.**
 
-*Current release: v1.2.0 (tables below report v1.2.0 where re-measured; embedded figures and the paper PDF are unchanged from v1.0/v1.1.0).*
+*Current release: v1.2.3 (tables below report v1.2.0 where re-measured; embedded figures and the paper PDF are unchanged from v1.0/v1.1.0).*
 
 CLADON aligns protein, DNA, RNA and coding sequences and infers maximum-likelihood trees in one C++20/OpenMP engine, with optional PyTorch CUDA acceleration.
 
@@ -173,7 +173,7 @@ All null tests below use α = 0.01 with zero encoder re-encoding.
   author  = {Tarashansky, Alexander},
   title   = {CLADON: Structure-Aware Multiple Sequence Alignment and Phylogenetic Tree Inference},
   year    = {2026},
-  version = {1.2.0},
+  version = {1.2.3},
   url     = {https://github.com/openevidence/cladon},
   license = {MIT}
 }
