@@ -17,4 +17,4 @@ jobs:
       - run: python -W error -m build
       - run: twine check --strict dist/*
       - run: pip install dist/*.whl
-      - run: pytest -v tests/test_cladon.py
+      - run: pytest -v tests/
