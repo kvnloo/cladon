@@ -32,6 +32,8 @@ For proteins it combines amino-acid substitutions (LG), predicted 3Di structural
 
 - **Large-tree log-likelihood and topology deficit (measured on v1.2.4):** On 9 unseen large empirical phylogenies, CLADON 1.2.4 loses to **FastTree 2.2.0 on all 9 of 9** (mean −5,493.94 LL, median −2,941.95 LL) and to **VeryFastTree 4.0.5 on all 9 of 9** (mean −5,282.21 LL, median −2,856.01 LL; also slower than VeryFastTree on 9/9, median +24.87 s). On 2 unseen large-taxon simulated trees, it trails FastTree2 on both (0W/0T/2L, mean nRF 0.0821 vs. 0.0683, +0.0138) and trails VeryFastTree on the 1 tree where VeryFastTree finished (0W/0T/1L).
 
+- **Bundled LG protein model exchangeabilities (v1.0.0–v1.2.4):** Six of the 190 amino-acid exchangeabilities in the bundled LG table (`CM`, `IP`, `KP`, `LP`, `MP`, `LS`, up to 43% off; inherited by the 20 C20 site profiles) differ from Le and Gascuel (2008), shifting fixed-branch log-likelihood by −10.87 on a 140-protein benchmark (WAG, JTT, and Q.pfam are unaffected). Fix queued for upcoming v1.4.0.
+
 ## Install and quick start
 
 ```bash
