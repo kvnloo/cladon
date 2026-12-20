@@ -14,7 +14,7 @@ For proteins it combines amino-acid substitutions (LG), predicted 3Di structural
 
 - **Twilight-zone alignment:** 0.8012 SP / 0.5804 TC on BAliBASE 3 RV11 (< 20% identity), 0.8588 / 0.7478 on HOMSTRAD, 0.7492 / 0.5769 on held-out SABRE, 0.9342 / 0.8657 on OXBench, and 0.9014 / 0.7683 on BAliBASE-DNA (`auto`).
 - **Large-N scaling:** associative hub-frame consistency lifts synthetic N = 2,000 `BB11005` core SP from 0.2740 to 0.6814 (TC 0.2955) and N = 5,000 `BB11030` from 0.2890 to 0.8935 (TC 0.7536) at roughly 2× the speed; lazy seriation cuts 30,000-nt viral genome peak RAM from 0.949 GB to 0.172 GB (5.5× less).
-- **Large trees:** spectral-inverse CTMC profile distances, BIC-before-BME selection, and stack-allocated CAT8 (R = 1) bring 10,000-taxon protein tree peak RAM from 1.118 GB to 0.583 GB (1.92× less) and nRF from 0.0915 to 0.0892 in 111.8 s.
+- **Large trees:** spectral-inverse CTMC profile distances, BIC-before-BME selection, and stack-allocated CAT8 (R = 1) bring 10,000-taxon protein tree peak RAM from 1.118 GB to 0.583 GB (1.92× less) and nRF from 0.0915 to 0.0892 in 111.8 s on the internal benchmark (note: on unseen large empirical and simulated trees, CLADON 1.2.4 trails FastTree2 and VeryFastTree; see Known issues and Independent Sealed Evaluation below).
 - **Calibrated forward homology test:** reuses already-encoded forward residue-level features (zero extra encoder passes) with 2D Legendre positional detrending and canonical SHA-256-ordered pairing, yielding 1/100 (1.0%) false positives on out-of-sample i.i.d. random proteins with `cpp_lite` and 2/80 (2.5%) with `CladonESM35` at α = 0.01.
 - **Direct 3Di input and incremental `--add`:** accepts experimental or AlphaFold Foldseek 3Di strings via `struct_3di` and adds new sequences onto existing alignments without altering existing column homology.
 - **Order-invariant:** byte-identical alignments and Newick trees regardless of input FASTA order.
@@ -29,6 +29,8 @@ For proteins it combines amino-acid substitutions (LG), predicted 3Di structural
 - **Large-N (`N ~ 1,000`) MSA column inflation and tail collapses (`v1.2.3`):** On 1,000-sequence Pfam families (`Balifam 1000`, 56 families), column width inflates to **11.252×** reference columns (vs. ClustalO 2.477× and FAMSA2 3.155×; and 105.0× on N = 1,024 pure random proteins, though `homologous=False`), with severe tail collapses on 5 families (including `PF00687`, `PF00079`, `PF02868` at SP 0.23–0.28 and 30–44× column expansion).
 
 - **Reverse-complement asymmetry (measured on v1.2.4):** Proteins, 3Di, and coding-ORF DNA are directional by design. On DNA phylogeny (*stamatak_dna_59*), default mode has RF 18 of 112 (|ΔLL| 98.37) under reverse complement, while `--no-indel` gives RF 0 of 112 (|ΔLL| 0.0245); on non-coding DNA MSA (*Rfam RF00016*, 18 sequences), 2,110 of 16,035 (13.16%) aligned residue pairs differ (Jaccard 0.8684; homology call unchanged).
+
+- **Large-tree log-likelihood and topology deficit (measured on v1.2.4):** On 9 unseen large empirical phylogenies, CLADON 1.2.4 loses to **FastTree 2.2.0 on all 9 of 9** (mean −5,493.94 LL, median −2,941.95 LL) and to **VeryFastTree 4.0.5 on all 9 of 9** (mean −5,282.21 LL, median −2,856.01 LL; also slower than VeryFastTree on 9/9, median +24.87 s). On 2 unseen large-taxon simulated trees, it trails FastTree2 on both (0W/0T/2L, mean nRF 0.0821 vs. 0.0683, +0.0138) and trails VeryFastTree on the 1 tree where VeryFastTree finished (0W/0T/1L).
 
 ## Install and quick start
 
@@ -99,6 +101,15 @@ On 5 independent MSA suites (394 families), 8 simulated tree regimes, and 11 rea
 - **MSA losses (`v1.2.3`):** Behind on the 1,000-sequence Pfam suite (`Balifam 1000`, 56 families): trails FAMSA 2.4.1 (20W/4T/32L, mean SP −0.0510, TC −0.0811) and MUSCLE 5.3 `-super5` on 46 completed families (11W/6T/29L, mean SP −0.0858, 95% CI −0.1417 to −0.0375), with 11.252× column expansion vs. ClustalO 2.477× and FAMSA2 3.155×.
 - **Empirical tree losses (`v1.2.3`, bit-identical in `v1.2.4`):** Trails IQ-TREE 3.1.4 `-fast` on 8 of 9 unique matrices (9/10 incl. shared matrix), FastTree 2.2.0 on 7 of 10 (7/11), and RAxML-NG 2.0.4 on 4 of 5 (4/6). Largest deficits: `dna_404` (−4,862.9 LL vs. IQ-TREE3, −3,966.6 vs. FastTree2), `dna_994` (−2,136.4 vs. FastTree2), `dna_500` (−208.0 vs. IQ-TREE3), and `prot_140` (−45.9 vs. RAxML-NG). On simulated trees, leads `deep128_prot_indel` (0.0608 vs. RAxML-NG 0.0720, IQ-TREE3 0.0816) and ties FastTree2 on `scale_2000t_prot` (0.0546 vs. 0.0566), while trailing IQ-TREE3 on `lba4_felsenstein` (0.10 vs. 0.00) and `scale_500t_prot/dna` (0.0583/0.0805 vs. 0.0443/0.0664).
 - **Homology-gate nulls (`v1.2.3`):** 0/60 (0.0%) on shuffled protein/DNA nulls (N = 2, 16, 40), 0/20 on distinct-motif 15%-mutated tandem repeats, N = 1,024 random proteins passes (`homologous=False`, p = 0.135), and 4/100 on natural unrelated CATH folds (0/20 at N = 2/8/16; 2/20 at N = 40 and 64).
+
+
+### Independent Sealed Evaluation (measured on v1.2.4, Aggregate-Only)
+
+Strictly aggregate results on 13 executed datasets (12 independent held-out + 1 large-N MSA size-scaling suite; measured on `cladon==1.2.4`; zero dataset identifiers listed):
+
+- **Protein MSA (2 suites: 1 held-out structural + 1 large-N scaling):** Ahead on sum-of-pairs (SP) score against MAFFT 7.526 (`--auto`: **2 wins, 0 ties, 0 losses**, mean 0.8090 vs. 0.7506, +0.0583), Clustal Omega (**2W/0T/0L**, mean 0.8090 vs. 0.7351, +0.0738), and FAMSA2 2.4.1 (**1W/1T/0L**, mean 0.8090 vs. 0.7617, +0.0473; TC score 1W/0T/1L, 0.6589 vs. 0.6236). Column expansion remains much wider than incumbents (mean **13.61×** vs. ClustalO 2.96× and FAMSA2 4.81×; 0W/1T/1L against each).
+- **Large empirical trees (9 unseen alignments, fixed-topology ML LL):** **0 wins, 0 ties, 9 losses** vs. FastTree 2.2.0 (mean delta **−5,493.94 LL**, median **−2,941.95 LL**; 95% CI −11,608.35 to −1,930.12) and **0 wins, 0 ties, 9 losses** vs. VeryFastTree 4.0.5 (mean delta **−5,282.21 LL**, median **−2,856.01 LL**; 95% CI −11,347.10 to −1,724.52). Multi-threaded CLADON is faster than single-threaded FastTree2 on 6/9 (median −5.22 s), and slower than VeryFastTree on 9/9 (median +24.87 s).
+- **Large simulated trees (2 unseen alignments):** **0 wins, 0 ties, 2 losses** vs. FastTree 2.2.0 on nRF (mean 0.0821 vs. 0.0683, +0.0138; faster on 2/2, 66.7 s vs. 118.33 s), and **0 wins, 0 ties, 1 loss** vs. VeryFastTree on the 1 completed tree (single-row values withheld).
 
 ### Structural protein and coding-DNA MSA (Internal Panel, v1.2.0)
 
