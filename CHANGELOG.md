@@ -2,6 +2,12 @@
 
 All notable changes to CLADON. Benchmarks are in the [README](README.md).
 
+## v1.2.4 — 2026-12-19
+
+- **Empirical-null spaced-seed long-pair diagonal envelope.** Replaced exact `k = 11` seeds, symmetric `L / 32768` strides, and the `max(4, best_v / 6)` vote cutoff in `estimate_long_diag_envelope` with spaced seeds (`w = 8 / span = 10` DNA exact 65,536 table, `w = 4 / span = 5` protein), coprime asymmetric strides, empirical composition-preserving collision expectation `sum_h c1(h) * c2(h)`, Poisson upper-tail Bonferroni filtering across 32-diagonal bins, and exact weighted colinear tile-chaining DP — fixing dropped 3' flanks (e.g. 382-nt deletion 1,700 nt from the 3' end) and odd-offset stride blindness past 65 kb while keeping tight linear-memory envelopes on repeat-bearing (5'/3' LTR) and circular-rotated genomes. Closes 1 of 3 audited fixed-constant cliffs (**2 kept cliffs remain open**: per-alphabet 2-scale quadrature nodes `(t_near, t_far)` and `_W_EMB = 2.0`).
+- **SIMD-specialized CTMC transition kernels.** Added compile-time `S = 20` and `S = 4` SIMD loops in `CTMCEigen::transition_P` and `transition_P_d1_d2` (bit-identical to the generic loops across all tree benchmarks, reducing phylogeny runtime with zero topology or likelihood change).
+- **Citation metadata and invariant tests.** Restored `cff-version: 1.2.0` with `version: 1.2.4` in `CITATION.cff`, and added `tests/test_v124_invariants.py` covering row-order permutation invariance (identical alignments, homology calls, and ML tree splits), explicit i.i.d. null false-call counts, and AT-rich 16 kb 3'-deletion long-pair alignment.
+
 ## v1.2.3 — 2026-12-19
 
 - **Unified two-scale Pair-HMM scoring at all dataset sizes.** Removed the arbitrary N <= 256 gate in `src/cladon/_native/cladon_native.cpp` so all pairs with Lu * Lv <= 4,000,000 use the unified two-scale log-evidence Pair-HMM mixture (reusing shared edge channels across both passes). Eliminates the scoring discontinuity above N = 256 (DNA half-length fragments at N = 262 improve from 0.9809 to 1.0000 with 33% fewer columns; N = 600 DNA indels gain +9.08 percentage points with 41% fewer columns; N = 1,000 protein recall gains +14.24 percentage points; N <= 256 remains bit-identical). Tradeoff: roughly 1.7–1.8x Step-2 runtime on N > 256 full pairs. Added regression test `tests/test_n256_scoring_cliff.py`.

@@ -6,7 +6,7 @@ https://github.com/user-attachments/assets/4937bf23-dbb5-40a0-aa81-c444e52279b3
 
 **Structure-aware multiple sequence alignment and maximum-likelihood phylogenetic tree inference with no dataset-specific tuning.**
 
-*Current release: v1.2.3 (tables below report v1.2.0 where re-measured; embedded figures and the paper PDF are unchanged from v1.0/v1.1.0).*
+*Current release: v1.2.4 (empirical-null long-pair seeding and bit-exact SIMD CTMC kernels; paired v1.2.4 long-pair/SIMD verification is shown under Production scaling, while earlier full-suite tables, figures, and the paper PDF are retained from v1.2.0/v1.1.0).*
 
 CLADON aligns protein, DNA, RNA and coding sequences and infers maximum-likelihood trees in one C++20/OpenMP engine, with optional PyTorch CUDA acceleration.
 
@@ -128,6 +128,18 @@ All null tests below use α = 0.01 with zero encoder re-encoding.
 | Skewed N = 20,000 Voronoi spanner (64 hubs) | 4.66 GB | 0.233 GB / 0.40 s | **0.200 GB** / 0.71 s |
 | 10,000-taxon protein tree | ~27 GB / nRF 0.2037 | 1.118 GB / nRF 0.0915 | **0.583 GB** / nRF 0.0892 (1.92× less RAM) |
 
+#### v1.2.4 paired long-pair & SIMD verification (same 32-core CPU host, 8 threads)
+
+| Workload | CLADON v1.2.3 (3-run mean) | **CLADON v1.2.4** |
+|---|---:|---:|
+| Human vs chimp mitogenome (`NC_012920.1` vs `NC_001643.1`) | 0.303 GB / 29.83 s | **0.300 GB** / **28.73 s** |
+| HIV-1-like 5'/3' LTR repeat pair (9.7 kb, 634-nt LTRs) | 0.144 GB / 8.50 s | 0.153 GB / **8.02 s** |
+| DNA 12,000 nt pair (8% sub) | 0.175 GB / 10.52 s | **0.133 GB** / **9.89 s** |
+| Viral genome 30,000 nt pair (8% sub) | 0.179 GB / 26.09 s | **0.168 GB** / **24.50 s** |
+| Natural protein 5,000 aa pair (`cpp_lite`) | 0.149 GB / 6.89 s | 0.149 GB / **6.63 s** |
+| AT-rich 16,000 nt 3'-del (75% AT, 382-nt del) | 0.2899 recall / 18.84 s / 0.538 GB | **1.0000** recall / 19.63 s / **0.173 GB** |
+| 1,000-taxon protein tree (SIMD CTMC) | 0.0883 nRF / 22.8 s / 0.502 GB | 0.0883 nRF / **21.7 s** / 0.502 GB |
+
 ## Limitations
 
 - **Homology recall tradeoff on remote proteins:** omitting the contextual embedding channel from the homology test restored nominal i.i.d. calibration at N = 40–64 on both encoders, but lowered recall on divergent twilight families (RV11 30/38 vs 36/38, HOMSTRAD 364/402 vs 395/402, SABRE 252/423 vs 369/423, OXBench 374/395 vs 382/395).
@@ -137,7 +149,7 @@ All null tests below use α = 0.01 with zero encoder re-encoding.
 - **Runtime regressions on small trees and long pairs:** 32-taxon trees are 1.4–2× slower than v1.1.0 (from wider SPR screening and GTR EM), and the 12k/30k/5k pairwise benchmarks ran slower on this host (17.1 s, 45.1 s, and 9.6 s vs 5.6–10.9 s, 17.0 s, and 4.5 s in v1.1.0).
 - **Large-N over-gapping:** on the synthetic N = 2,000 and N = 5,000 expansions (substitutions and deletions only), v1.2.0 achieves high core SP/TC (0.6814 / 0.2955 and 0.8935 / 0.7536) but produces 7,561 and 19,362 total columns — over-gapping that SP does not penalize. FAMSA and MAFFT `--auto` remain much faster at N ≥ 2,000.
 - **Pure-nucleotide, short-sequence and non-coding RNA limits:** explicit `alphabet="dna"` trails MUSCLE 5.3 on coding DNA (use `alphabet="auto"` or `"codon"`).
-  Homology recall drops on very short inputs (< 25–40 aa or < 30 nt), identical homopolymers and exact tandem repeats return `homologous=False` (p = 1.0), and long pairs (> 4M cells) skip terminal trim, detrending, and the far scale in the null test. Non-coding RNA base-pairing and domain rearrangements are not modeled.
+  Homology recall drops on very short inputs (< 25–40 aa or < 30 nt), sequences with fewer than 5 canonical residues or homopolymers return `homologous=False` (p = 1.0), and long pairs (> 4M cells) skip terminal trim, detrending, and the far scale in the null test. Non-coding RNA base-pairing and domain rearrangements are not modeled.
 - **Pretrained encoder and fallback:** `CladonESM35` uses a pretrained language model; the pure-C++ fallback (`cpp_lite`) scores below MUSCLE 5.3 and MAFFT.
 
 <details><summary>Runtime scaling paths (logged in <code>result.stats</code>)</summary>
@@ -146,8 +158,8 @@ All null tests below use α = 0.01 with zero encoder re-encoding.
 |---|---|---|
 | Embedding storage | total residues > 500,000 | Stores 480-dim embeddings in an automatically unlinked float16 memory-mapped temp file (`used_fp16_mmap = 1`; `q3` and `qp` stay FP32 in RAM). |
 | Homology spanner | N ≤ 36 / ≤ 1,000 / > 1,000 | `complete` / `sparse_exact` (k-NN ∪ MST ∪ hubs) / `megascale_voronoi` (recursive bounded-bucket Voronoi with cap max(64, ceil(sqrt(N))) and up to 64 top-level consensus hubs). |
-| Pair-HMM DP | L1·L2 ≤ 2.5M / ≤ 4M / > 4M | Flat 5-state DP / checkpointed O(L·sqrt(L)) full DP / k-mer anchor-envelope banded checkpointed DP doubling width until `boundary_mass ≤ 1e-3`. |
-| Divergence scoring | N ≤ 256 and L1·L2 ≤ 4M vs larger | Calibrated two-scale `logZ(t)` mixture with cached `(s_emb, s_pssm)` vs likelihood-selected single bin over the 16-bin CTMC grid. |
+| Pair-HMM DP | L1·L2 ≤ 2.5M / ≤ 4M / > 4M | Flat 5-state DP / checkpointed O(L·sqrt(L)) full DP / empirical-null spaced-seed anchor-envelope banded checkpointed DP doubling width until `boundary_mass ≤ 1e-3`. |
+| Divergence scoring | L1·L2 ≤ 4M vs > 4M (all N) | Calibrated two-scale `logZ(t)` mixture with cached `(s_emb, s_pssm)` at every N vs single-bin anchor-banded Pair-HMM above 4M cells. |
 | Guide tree and consistency | N ≤ 1,000 vs > 1,000; N ≤ 512 | UPGMA + direct sparse consistency vs iterative medoid bisection + associative 3-hop hub-frame consistency (≤ 64 hubs), with balanced guide-tree weights at all N. Split refinement runs for N ≤ 512 (≤ 160 splits). |
 | Profile-profile MEA | M1·M2 > 4,000,000 | Banded O(M·W) MEA DP doubling width on band touch. Megascale merges band on weighted hub-column indices; otherwise isotonic seriation runs lazily on the first banded merge. |
 | Phylogeny engine | N ≤ 128 / ≤ 1,200 / ≤ 2,000 / > 2,000 | BIONJ + Gamma4 + NNI + SPR (≤ 128); BIONJ + BIC + spectral-inverse BME-SPR + Gamma4 + NNI (≤ 1,200); landmark BIONJ + 128-taxon BIC + spectral-inverse BME-SPR + Gamma4 (≤ 2,000) or CAT8 (R = 1, protein non-C20) / Gamma2 (DNA or C20) + FP32 internal CLVs (> 2,000). Initial GTR EM runs for N ≤ 1,200; post-search GTR EM runs for N ≤ 2,000. |
@@ -158,10 +170,10 @@ All null tests below use α = 0.01 with zero encoder re-encoding.
 
 | Module | Constants and ranges | Role |
 |---|---|---|
-| Scoring and calibration | `w_seq=1.0`, `w_3di=1.0`, `w_emb=2.0`, `w_pssm=1.0`, `rho_3di=1.0`; EBA shift -0.5, variance floor 1e-6; divergence scales (0.55, 1.90) protein / (0.30, 0.90) nucleotide; 16-bin grid 0.12–3.12; log-evidence clamp [-16, 16]; Karlin-Altschul bracket [0.15, 4.50], diagonal exclusion 0.08; posterior prune 1e-3 (floor 5e-4); edge weight 0.25 + 0.75·mean_max_p; direct 3Di one-hot 0.99; EM channel cache cap 256 MB | Multi-channel log-odds, Karlin-Altschul scaling, and caching |
+| Scoring and calibration | `w_seq=1.0`, `w_3di=1.0`, `w_emb=2.0`, `w_pssm=1.0`, `rho_3di=1.0`; EBA shift -0.5, variance floor 1e-6; divergence scales (0.55, 1.90) protein / (0.30, 0.90) nucleotide; 16-bin grid 0.12–3.12; log-evidence clamp [-16, 16]; Karlin-Altschul bracket [0.15, 4.50], diagonal exclusion 0.08; posterior prune 1e-3 (floor 5e-4); edge weight 0.25 + 0.75·mean_max_p; direct 3Di one-hot 0.99; EM channel cache cap 256 MB; long-pair envelope spaced seeds w=8/span=10 DNA / w=4/span=5 AA, HSIZE=65,536, MAX_OCC=8, 32-diagonal bins, min 4 votes, Poisson Bonferroni α=1e-4/n_bins, colinear tile-chaining DP (tile_w=max(256, L1/256), cap 512) | Multi-channel log-odds, Karlin-Altschul scaling, and caching |
 | Bi-affine gap EM | Initial (d1, e1, d2, e2) = (0.030, 0.68, 0.006, 0.94) protein / (0.012, 0.86, 0.002, 0.96) nucleotide; priors `PRIOR_M=50`, `PRIOR_G=10`; bounds d1 in [1e-4, 0.20], e1 in [0.10, 0.94], d2 in [1e-5, 0.08], e2 in [0.70, 0.99] with e2 ≥ e1 + 0.04; stop < 1e-3 (max 3 passes) | Regularized empirical-Bayes gap adaptation |
 | Consistency, hub frame and `--add` | Self-consistency weight 2.0; 2 rounds (1 for N > 512); max 64 hubs (≤ 8 hub columns/profile column, 1e-3·max prune); 0.5/0.5 hub-vs-direct blend; hub-band `sigma_phi=8.0`; Huber 1.345 / Welsch 2.9846 damping 0.7 (lazy); coverage blend `cov / (cov + 0.01)`; MEA gap penalty -1e-4; `--add` penalties (-2.5, -0.35) protein / (-2.0, -0.30) nucleotide at t = 1.0 / 0.5 | Sparse consistency, megascale merges, and incremental alignment |
-| Homology and ORF tests | Nominal α = 0.01; null weights `(1, 1, 0, 1)` protein / `(1, 0, 0, 0)` nucleotide; protein pLM trim `min(10, max(0, (L - 15) / 4))`; 2D non-constant Legendre degree 3; B = 5 forward blocks (119 non-identity permutations, early stop `n_ge ≥ 1` after `min_k = 16` full / `4` long for N_unique < 8; up to 32 SHA-256-ordered disjoint pairs vs 4 fixed derangements for N_unique ≥ 8); exact zero-entropy homopolymer check; ORF test L ≥ 60 nt, ≥ 20 codons, ≥ 90% stop-free (0/1,200 false triggers verified in v1.1.0) | Orientation-preserving null calibration and automatic coding detection |
+| Homology and ORF tests | Nominal α = 0.01; null weights `(1, 1, 0, 1)` protein / `(1, 0, 0, 0)` nucleotide; protein pLM trim `min(10, max(0, (L - 15) / 4))`; 2D non-constant Legendre degree 3; B = 5 forward blocks (119 non-identity permutations, early stop `n_ge ≥ 1` after min_k = 16 full / 4 long for N_unique < 8; up to 32 SHA-256-ordered disjoint pairs vs 4 fixed derangements for N_unique ≥ 8); exact zero-entropy homopolymer check; ORF test L ≥ 60 nt, ≥ 20 codons, ≥ 90% stop-free (0/1,200 false triggers verified in v1.1.0) | Orientation-preserving null calibration and automatic coding detection |
 | Encoder and phylogeny | Window 1,022 aa, stride 768 aa; Gamma α in [0.15, 8.0] (7 steps; backbone [0.2, 6.0], 4 steps); CAT8 (8 Yang-mean rates, N > 2,000 protein non-C20); spectral α clamp [0.1, 100]; 1,024-point spectral table t in [1e-4, 15.0]; indel μ in [0.005, 0.8] (gap fraction [0.005, 0.50]); column weight floor 0.1 (HAC includes ≥ 0.1); GTR EM 4 initial + 3 post-search passes, prior `0.01·pi_i·pi_j`, exchangeability clamp [1e-3, 100]; BME-SPR 256/128 Gini-stratified columns, radius 10, prune 0.05; SPR screen -15.0; HAC AR(1) cap 0.92, lag 64, floor 0.05; `min_support_collapse=0.50` | Windowed encoding, rate heterogeneity, model fitting, and branch support |
 
 </details>
@@ -173,7 +185,7 @@ All null tests below use α = 0.01 with zero encoder re-encoding.
   author  = {Tarashansky, Alexander},
   title   = {CLADON: Structure-Aware Multiple Sequence Alignment and Phylogenetic Tree Inference},
   year    = {2026},
-  version = {1.2.3},
+  version = {1.2.4},
   url     = {https://github.com/openevidence/cladon},
   license = {MIT}
 }

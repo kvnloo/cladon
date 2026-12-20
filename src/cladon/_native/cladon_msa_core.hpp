@@ -238,68 +238,234 @@ struct BandedScores {
     }
 };
 
-// Fast O(L) deterministic diagonal-envelope estimator via exact k-mer voting (step=1, k=11 DNA / k=5 AA).
-// Returns [min_shift, max_shift] covering all supported anchor diagonals (handles prefixes, suffixes, AND large internal indels on Attempt #1!).
+// Exact upper tail of Poisson(lam): P(Pois(lam) >= k) = regularized lower incomplete gamma P(k, lam)
+static inline double poisson_upper_tail_env(int k, double lam) {
+    if (k <= 0) return 1.0;
+    if (lam <= 0.0) return 0.0;
+    double a = (double)k;
+    if (lam < a + 1.0) {
+        double ap = a, sum = 1.0 / a, del = sum;
+        for (int n = 1; n <= 300; ++n) {
+            ap += 1.0; del *= lam / ap; sum += del;
+            if (del < sum * 1e-13) break;
+        }
+        double lv = std::log(std::max(sum, 1e-300)) - lam + a * std::log(lam) - std::lgamma(a);
+        return (lv < -700.0) ? 0.0 : std::min(1.0, std::exp(lv));
+    } else {
+        double b = lam + 1.0 - a, c = 1e30, d = 1.0 / b, h = d;
+        for (int i = 1; i <= 300; ++i) {
+            double an = -i * (i - a); b += 2.0;
+            d = an * d + b; if (std::fabs(d) < 1e-30) d = 1e-30;
+            c = b + an / c; if (std::fabs(c) < 1e-30) c = 1e-30;
+            d = 1.0 / d; double del = d * c; h *= del;
+            if (std::fabs(del - 1.0) < 1e-12) break;
+        }
+        double lq = std::log(std::max(h, 1e-300)) - lam + a * std::log(lam) - std::lgamma(a);
+        double q = (lq < -700.0) ? 0.0 : std::min(1.0, std::exp(lq));
+        return std::max(0.0, 1.0 - q);
+    }
+}
+
+// Empirical-null spaced-seed + exact colinear tile-chaining diagonal-envelope estimator for long pairs:
+// Uses spaced seeds (DNA w=8/span=10 exact 65536 table; AA w=4/span=5), coprime asymmetric strides,
+// empirical composition-preserving collision expectation mu_total = sum_h c1(h)*c2(h), Poisson upper-tail
+// Bonferroni filtering over 32-diagonal bins, and exact weighted colinear chaining DP over bounded-width
+// tiles so non-colinear repeats (5'/3' LTRs, circular wrap-arounds, duplicated genes) never inflate the hull.
 static std::pair<int, int> estimate_long_diag_envelope(const uint8_t* aa1, int L1, const uint8_t* aa2, int L2, int A_dim, bool rev_seq2 = false) {
-    int k = (A_dim == 4) ? 11 : 5;
-    if (L1 < k || L2 < k) return {0, L2 - L1};
-    const int HSIZE = 65536;
-    std::vector<int> first_pos(HSIZE, -1);
-    std::vector<uint8_t> count_h(HSIZE, 0);
-    auto hash_k = [&](const uint8_t* p) -> uint32_t {
-        uint32_t h = 2166136261u;
-        for (int d = 0; d < k; ++d) {
-            if (p[d] >= A_dim) return UINT32_MAX;
-            h = (h ^ (uint32_t)p[d]) * 16777619u;
-        }
-        return h & (HSIZE - 1);
-    };
-    int step1 = (L1 > 65536) ? (L1 / 32768) : 1;
-    for (int i = 0; i + k <= L1; i += step1) {
-        uint32_t h = hash_k(aa1 + i);
-        if (h == UINT32_MAX) continue;
-        if (count_h[h] < 2) count_h[h]++;
-        if (count_h[h] == 1) first_pos[h] = i;
-        else first_pos[h] = -2;
-    }
-    int max_span = L1 + L2 + 128;
-    int n_bins = (max_span / 64) + 2;
-    std::vector<int> votes(n_bins, 0);
-    int step2 = (L2 > 65536) ? (L2 / 32768) : 1;
-    int best_v = 0, best_b = -1;
-    for (int j = 0; j + k <= L2; j += step2) {
-        uint32_t h;
-        if (!rev_seq2) {
-            h = hash_k(aa2 + j);
+    const bool is_dna = (A_dim == 4);
+    const int span = is_dna ? 10 : 5;
+    static const int dna_sp[8] = {0, 1, 2, 3, 5, 6, 8, 9};
+    static const int aa_sp[4]  = {0, 1, 3, 4};
+    constexpr int HSIZE = 65536;
+    constexpr int MAX_OCC = 8;
+
+    if (L1 < span || L2 < span) return {std::min(0, L2 - L1), std::max(0, L2 - L1)};
+
+    int step1 = (L1 <= 524288) ? 1 : (1 + L1 / 524288);
+    int step2 = std::max(1, L2 / 65536);
+    while (std::gcd(step1, step2) != 1) step2++;
+
+    auto encode_key1 = [&](int pos) -> int {
+        if (is_dna) {
+            uint32_t h = 0;
+            for (int t = 0; t < 8; ++t) {
+                uint8_t c = aa1[pos + dna_sp[t]];
+                if (c >= 4) return -1;
+                h = (h << 2) | c;
+            }
+            return (int)h;
         } else {
-            uint8_t kbuf[16];
-            for (int d = 0; d < k; ++d) kbuf[d] = aa2[L2 - 1 - (j + d)];
-            h = hash_k(kbuf);
+            uint32_t h = 0;
+            for (int t = 0; t < 4; ++t) {
+                uint8_t c = aa1[pos + aa_sp[t]];
+                if (c >= 20) return -1;
+                h = h * 20u + c;
+            }
+            return (int)(((h * 2654435761u) >> 16) & (HSIZE - 1));
         }
-        if (h == UINT32_MAX) continue;
-        int i = first_pos[h];
-        if (i >= 0) {
-            int shift = (j - i) + L1;
-            int b = std::clamp(shift / 64, 0, n_bins - 1);
-            if (++votes[b] > best_v) { best_v = votes[b]; best_b = b; }
+    };
+    auto encode_key2 = [&](int pos) -> int {
+        if (is_dna) {
+            uint32_t h = 0;
+            for (int t = 0; t < 8; ++t) {
+                int idx = pos + dna_sp[t];
+                uint8_t c = rev_seq2 ? aa2[L2 - 1 - idx] : aa2[idx];
+                if (c >= 4) return -1;
+                h = (h << 2) | c;
+            }
+            return (int)h;
+        } else {
+            uint32_t h = 0;
+            for (int t = 0; t < 4; ++t) {
+                int idx = pos + aa_sp[t];
+                uint8_t c = rev_seq2 ? aa2[L2 - 1 - idx] : aa2[idx];
+                if (c >= 20) return -1;
+                h = h * 20u + c;
+            }
+            return (int)(((h * 2654435761u) >> 16) & (HSIZE - 1));
+        }
+    };
+
+    std::vector<int> tot1(HSIZE, 0);
+    for (int i = 0; i <= L1 - span; i += step1) {
+        int h = encode_key1(i);
+        if (h >= 0) tot1[h]++;
+    }
+    std::vector<int> occ_pos((size_t)HSIZE * MAX_OCC, -1);
+    std::vector<int> occ_cnt(HSIZE, 0);
+    int n_idx1 = 0;
+    for (int i = 0; i <= L1 - span; i += step1) {
+        int h = encode_key1(i);
+        if (h >= 0 && tot1[h] <= MAX_OCC) {
+            occ_pos[(size_t)h * MAX_OCC + occ_cnt[h]++] = i;
+            n_idx1++;
         }
     }
-    if (best_v < 3) {
-        int a = std::min(0, L2 - L1), b = std::max(0, L2 - L1);
-        return {a, b};
+    if (n_idx1 == 0) return {std::min(0, L2 - L1), std::max(0, L2 - L1)};
+
+    constexpr int BSHIFT = 5;
+    constexpr int BWIDTH = 1 << BSHIFT; // 32 diagonals per bin
+    const int n_bins = ((L1 + L2) >> BSHIFT) + 3;
+    std::vector<int> votes(n_bins, 0);
+    std::vector<int> cnt2(HSIZE, 0);
+    for (int j = 0; j <= L2 - span; j += step2) {
+        int h = encode_key2(j);
+        if (h < 0) continue;
+        int c1 = occ_cnt[h];
+        if (c1 == 0) continue;
+        cnt2[h]++;
+        const int* p = occ_pos.data() + (size_t)h * MAX_OCC;
+        for (int k = 0; k < c1; ++k) {
+            int b = (j - p[k] + L1) >> BSHIFT;
+            if (b >= 0 && b < n_bins) votes[b]++;
+        }
     }
-    // Include all diagonal bins with strong anchor support (>= max(4, best_v / 6)) so multi-segment indels
-    // (e.g. a 2,000-nt internal deletion creating two strong diagonals) are BOTH inside the band immediately!
-    int thresh = std::max(4, best_v / 6);
-    int b_lo = best_b, b_hi = best_b;
+
+    double mu_total = 0.0;
+    for (int h = 0; h < HSIZE; ++h) {
+        if (occ_cnt[h] > 0 && cnt2[h] > 0) mu_total += (double)occ_cnt[h] * (double)cnt2[h];
+    }
+    if (mu_total <= 0.0) return {std::min(0, L2 - L1), std::max(0, L2 - L1)};
+
+    const double area_tot = (double)L1 * (double)L2;
+    const double alpha_bonf = 1e-4 / (double)std::max(1, n_bins);
+    std::vector<uint8_t> bin_pass(n_bins, 0);
+    int n_pass = 0;
     for (int b = 0; b < n_bins; ++b) {
-        if (votes[b] >= thresh) {
-            if (b < b_lo) b_lo = b;
-            if (b > b_hi) b_hi = b;
+        int v = votes[b];
+        if (v < 4) continue;
+        int d0 = (b << BSHIFT) - L1;
+        double area_b = 0.0;
+        for (int d = d0; d < d0 + BWIDTH; ++d) {
+            int ov = std::min(L1, L2 - d) - std::max(0, -d);
+            if (ov > 0) area_b += (double)ov;
+        }
+        double lam_b = mu_total * (area_b / area_tot);
+        if (poisson_upper_tail_env(v, std::max(lam_b, 1e-9)) < alpha_bonf) {
+            bin_pass[b] = 1;
+            n_pass++;
         }
     }
-    int s_lo = b_lo * 64 - L1;
-    int s_hi = b_hi * 64 - L1 + 64;
+    if (n_pass == 0) return {std::min(0, L2 - L1), std::max(0, L2 - L1)};
+
+    // Group hits from passing bins into monotone coordinate tiles along seq1 and find the maximum-weight
+    // colinear alignment chain (excluding circular wrap-arounds, 5'/3' LTRs, and off-diagonal repeats).
+    const int tile_w = std::max(256, L1 / 256);
+    struct Hit { uint64_t key; int b, i, j; };
+    std::vector<Hit> hits;
+    hits.reserve(std::min(L2 / step2 + 16, 131072));
+    for (int j = 0; j <= L2 - span; j += step2) {
+        int h = encode_key2(j);
+        if (h < 0) continue;
+        int c1 = occ_cnt[h];
+        if (c1 == 0) continue;
+        const int* p = occ_pos.data() + (size_t)h * MAX_OCC;
+        for (int k = 0; k < c1; ++k) {
+            int i = p[k];
+            int b = (j - i + L1) >> BSHIFT;
+            if (b >= 0 && b < n_bins && bin_pass[b]) {
+                int tl = i / tile_w;
+                hits.push_back({((uint64_t)(uint32_t)b << 32) | (uint32_t)tl, b, i, j});
+            }
+        }
+    }
+    if (hits.empty()) return {std::min(0, L2 - L1), std::max(0, L2 - L1)};
+    std::sort(hits.begin(), hits.end(), [](const Hit& x, const Hit& y) { return x.key < y.key; });
+
+    struct Anchor { int b, i_min, i_max, j_min, j_max, w; };
+    std::vector<Anchor> raw;
+    raw.reserve(512);
+    for (size_t idx = 0; idx < hits.size(); ) {
+        uint64_t ky = hits[idx].key;
+        Anchor a{hits[idx].b, hits[idx].i, hits[idx].i, hits[idx].j, hits[idx].j, 0};
+        while (idx < hits.size() && hits[idx].key == ky) {
+            a.i_min = std::min(a.i_min, hits[idx].i);
+            a.i_max = std::max(a.i_max, hits[idx].i);
+            a.j_min = std::min(a.j_min, hits[idx].j);
+            a.j_max = std::max(a.j_max, hits[idx].j);
+            a.w++;
+            idx++;
+        }
+        raw.push_back(a);
+    }
+
+    if (raw.size() > 512) {
+        std::sort(raw.begin(), raw.end(), [](const Anchor& a, const Anchor& b) {
+            if (a.w != b.w) return a.w > b.w;
+            return (a.i_min != b.i_min) ? (a.i_min < b.i_min) : (a.j_min < b.j_min);
+        });
+        raw.resize(512);
+    }
+    std::sort(raw.begin(), raw.end(), [](const Anchor& a, const Anchor& b) {
+        if (a.i_min != b.i_min) return a.i_min < b.i_min;
+        if (a.j_min != b.j_min) return a.j_min < b.j_min;
+        return a.b < b.b;
+    });
+
+    const int K = (int)raw.size();
+    std::vector<int> dp(K, 0), prev(K, -1);
+    int best_end = 0;
+    for (int k = 0; k < K; ++k) {
+        dp[k] = raw[k].w;
+        for (int p = 0; p < k; ++p) {
+            bool colinear = (std::abs(raw[k].b - raw[p].b) <= 1)
+                ? (raw[p].i_max < raw[k].i_min && raw[p].j_max <= raw[k].j_min + BWIDTH)
+                : (raw[p].i_max <= raw[k].i_min && raw[p].j_max <= raw[k].j_min);
+            if (colinear && dp[p] + raw[k].w > dp[k]) {
+                dp[k] = dp[p] + raw[k].w;
+                prev[k] = p;
+            }
+        }
+        if (dp[k] > dp[best_end]) best_end = k;
+    }
+
+    int b_lo = n_bins, b_hi = -1;
+    for (int cur = best_end; cur >= 0; cur = prev[cur]) {
+        if (raw[cur].b < b_lo) b_lo = raw[cur].b;
+        if (raw[cur].b > b_hi) b_hi = raw[cur].b;
+    }
+    int s_lo = std::max(-L1, (b_lo << BSHIFT) - L1);
+    int s_hi = std::min(L2, ((b_hi + 1) << BSHIFT) - L1);
     return {s_lo, s_hi};
 }
 

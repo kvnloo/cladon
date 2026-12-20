@@ -24,8 +24,31 @@ struct CTMCEigen {
     std::vector<double> U;     // [S * S] row-major
     std::vector<double> Uinv;  // [S * S] row-major
 
-    // Compute P(t) = U diag(exp(t * evals)) Uinv (row-major [S x S])
+    template <int SC>
+    inline void transition_P_fixed(double t, double* __restrict__ P) const {
+        const double* __restrict__ U_p = U.data();
+        const double* __restrict__ Ui_p = Uinv.data();
+        double ex[SC];
+        for (int k = 0; k < SC; ++k) ex[k] = std::exp(t * evals[k]);
+        for (int i = 0; i < SC; ++i) {
+            const double* __restrict__ ui = U_p + i * SC;
+            double* __restrict__ pi_row = P + i * SC;
+            #pragma omp simd
+            for (int j = 0; j < SC; ++j) pi_row[j] = 0.0;
+            for (int k = 0; k < SC; ++k) {
+                const double c = ui[k] * ex[k];
+                const double* __restrict__ uik = Ui_p + k * SC;
+                #pragma omp simd
+                for (int j = 0; j < SC; ++j) pi_row[j] += c * uik[j];
+            }
+            #pragma omp simd
+            for (int j = 0; j < SC; ++j) if (pi_row[j] < 1e-15) pi_row[j] = 1e-15;
+        }
+    }
+
     inline void transition_P(double t, double* P) const {
+        if (S == 20) { transition_P_fixed<20>(t, P); return; }
+        if (S == 4)  { transition_P_fixed<4>(t, P);  return; }
         double ex[20];
         for (int k = 0; k < S; ++k) ex[k] = std::exp(t * evals[k]);
         for (int i = 0; i < S; ++i) {
@@ -41,15 +64,49 @@ struct CTMCEigen {
         }
     }
 
-    // Compute P(t), dP/dt, d2P/dt2 simultaneously for analytical Newton branch-length optimization
+    template <int SC>
+    inline void transition_P_d1_d2_fixed(double t, double* __restrict__ P, double* __restrict__ dP, double* __restrict__ d2P) const {
+        const double* __restrict__ U_p = U.data();
+        const double* __restrict__ Ui_p = Uinv.data();
+        double e0[SC], e1[SC], e2[SC];
+        for (int k = 0; k < SC; ++k) {
+            double l = evals[k];
+            double e = std::exp(t * l);
+            e0[k] = e; e1[k] = l * e; e2[k] = l * l * e;
+        }
+        for (int i = 0; i < SC; ++i) {
+            const double* __restrict__ ui = U_p + i * SC;
+            double* __restrict__ r0 = P   + i * SC;
+            double* __restrict__ r1 = dP  + i * SC;
+            double* __restrict__ r2 = d2P + i * SC;
+            #pragma omp simd
+            for (int j = 0; j < SC; ++j) { r0[j] = 0.0; r1[j] = 0.0; r2[j] = 0.0; }
+            for (int k = 0; k < SC; ++k) {
+                const double c0 = ui[k] * e0[k];
+                const double c1 = ui[k] * e1[k];
+                const double c2 = ui[k] * e2[k];
+                const double* __restrict__ uik = Ui_p + k * SC;
+                #pragma omp simd
+                for (int j = 0; j < SC; ++j) {
+                    const double v = uik[j];
+                    r0[j] += c0 * v;
+                    r1[j] += c1 * v;
+                    r2[j] += c2 * v;
+                }
+            }
+            #pragma omp simd
+            for (int j = 0; j < SC; ++j) if (r0[j] < 1e-15) r0[j] = 1e-15;
+        }
+    }
+
     inline void transition_P_d1_d2(double t, double* P, double* dP, double* d2P) const {
+        if (S == 20) { transition_P_d1_d2_fixed<20>(t, P, dP, d2P); return; }
+        if (S == 4)  { transition_P_d1_d2_fixed<4>(t, P, dP, d2P);  return; }
         double e0[20], e1[20], e2[20];
         for (int k = 0; k < S; ++k) {
             double l = evals[k];
             double e = std::exp(t * l);
-            e0[k] = e;
-            e1[k] = l * e;
-            e2[k] = l * l * e;
+            e0[k] = e; e1[k] = l * e; e2[k] = l * l * e;
         }
         for (int i = 0; i < S; ++i) {
             const double* ui = U.data() + i * S;
@@ -64,9 +121,7 @@ struct CTMCEigen {
                 const double* uik = Uinv.data() + k * S;
                 for (int j = 0; j < S; ++j) {
                     double v = uik[j];
-                    r0[j] += c0 * v;
-                    r1[j] += c1 * v;
-                    r2[j] += c2 * v;
+                    r0[j] += c0 * v; r1[j] += c1 * v; r2[j] += c2 * v;
                 }
             }
             for (int j = 0; j < S; ++j) if (r0[j] < 1e-15) r0[j] = 1e-15;
