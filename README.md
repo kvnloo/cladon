@@ -19,6 +19,15 @@ For proteins it combines amino-acid substitutions (LG), predicted 3Di structural
 - **Direct 3Di input and incremental `--add`:** accepts experimental or AlphaFold Foldseek 3Di strings via `struct_3di` and adds new sequences onto existing alignments without altering existing column homology.
 - **Order-invariant:** byte-identical alignments and Newick trees regardless of input FASTA order.
 
+
+## Known issues (measured on v1.2.3)
+
+*(All numbers below were measured on `cladon==1.2.3`. Release `v1.2.4` changes only long-pair diagonal seeding for pairs with `L1 * L2 > 4,000,000` and bit-exact SIMD CTMC kernels; 0 of the 394 open MSA families reach that length threshold [max 854,582], so all open MSA suites, phylogenetic trees, branch supports, and null checks below are bit-identical in `v1.2.4`.)*
+
+- **Star-tree branch-support overconfidence (`v1.2.3`, bit-identical in `v1.2.4`):** On 20 pure i.i.d. uniform 20-AA 32-taxon alignments (L = 200, 580 internal splits, zero true branching signal), CLADON assigns support >= 0.95 to **217 of 580 (37.4%)** pure-noise splits — 15.5× higher than IQ-TREE 3.1.4 `-alrt 1000` (14 of 580, **2.41%**). Even with `--collapse-polytomies`, CLADON retains 437 of 580 (75.3%) spurious resolved splits.
+- **Column-order dependence in tree inference (`v1.2.3`, bit-identical in `v1.2.4`):** Shuffling alignment columns (n = 1; FastTree 2 gives exact RF = 0/112, nRF = 0.0000) changes trees under default indel-aware mode: on gappy `stamatak_dna_59` (6,951 sites, 44.24% gaps), breaking gap runs collapses the tree to **RF = 100/112 (nRF = 0.8929)** and drops log-likelihood by **−6,430.43 LL** (−53,991.57 to −60,422.01); on nearly gapless `prot_140` (1,104 sites, 0.58% gaps), RF = 18/274 (nRF = 0.0657). With **`--no-indel`**, the gap-run collapse is eliminated (and original `dna_59` LL improves by +84.27, from −53,991.57 to −53,907.30), but smaller column-order dependence persists: `dna_59` **RF = 8/112 (nRF = 0.0714)** and `prot_140` **RF = 20/274 (nRF = 0.0730)**. By contrast, sequence-order shuffle invariance is exact (15/15 PLM GPU alignments and 2/2 empirical trees byte-identical, nRF = 0.0).
+- **Large-N (`N ~ 1,000`) MSA column inflation and tail collapses (`v1.2.3`):** On 1,000-sequence Pfam families (`Balifam 1000`, 56 families), column width inflates to **11.252×** reference columns (vs. ClustalO 2.477× and FAMSA2 3.155×; and 105.0× on N = 1,024 pure random proteins, though `homologous=False`), with severe tail collapses on 5 families (including `PF00687`, `PF00079`, `PF02868` at SP 0.23–0.28 and 30–44× column expansion).
+
 ## Install and quick start
 
 ```bash
@@ -67,7 +76,29 @@ Full release notes: [CHANGELOG.md](CHANGELOG.md).
 
 Every CLADON number uses the default `Cladon().align()` / `Cladon().infer_tree()` call with zero subsampling. Comparators are sequence-only aligners (retained from v1.1.0); CLADON's protein mode uses `CladonESM35` (distilled on 29,772 UniRef/AlphaFold proteins sharing 0 exact sequences with HOMSTRAD, SABRE and OXBench, and 15/3,904 with BAliBASE 3).
 
-### Structural protein and coding-DNA MSA
+
+### Independent Open Benchmark (measured on v1.2.3, Audited)
+
+On 5 independent MSA suites (394 families), 8 simulated tree regimes, and 11 real Stamatakis empirical alignments (10 unique matrices, as `dna_125`/`dna_128` share a base matrix; exact fixed-topology ML log-likelihood via `IQ-TREE 3.1.4 -te`), measured on `cladon==1.2.3` (1× H100 GPU for protein MSA `cladon[plm]`; C++20/OpenMP CLI for Rfam ncRNA and trees; `v1.2.4` leaves all 394 open MSA families [max `L1 * L2` = 854,582 < 4,000,000] and all trees bit-identical):
+
+| Comparison (v1.2.3) | Paired N | W / T / L | CLADON 1.2.3 | Incumbent | Mean Delta |
+|---|---:|---:|---:|---:|---:|
+| Open MSA (5 suites) SP vs. MAFFT | 5 | 4/0/1 | 0.7371 | 0.6727 | +0.0643 |
+| Open MSA (5 suites, matched-46 Balifam 1000) SP vs. MUSCLE 5.3 | 5 | 4/0/1 | — | — | +0.0428 |
+| Protein MSA (4 suites) SP vs. FAMSA 2.4.1 | 4 | 3/0/1 | 0.6975 | 0.6124 | +0.0851 |
+| Protein MSA (4 suites) Column expansion vs. FAMSA 2.4.1 | 4 | 0/2/2 | 3.79× | 1.61× | +2.18× |
+| Simulated trees (8 regimes) nRF vs. FastTree 2.2.0 | 8 | 3/3/2 | 0.0690 | 0.0919 | −0.0229 |
+| Simulated trees (6 regimes) nRF vs. IQ-TREE 3.1.4 `-fast` | 6 | 2/1/3 | 0.0707 | 0.0571 | +0.0136 |
+| Empirical phylogenies (10 unique matrices) ML LL vs. FastTree 2.2.0 | 10 | 3/0/7 | — | — | −611.0 LL (med −65.0) |
+| Empirical phylogenies (9 unique matrices) ML LL vs. IQ-TREE 3.1.4 `-fast` | 9 | 1/0/8 | — | — | −628.8 LL (med −90.6) |
+| Empirical phylogenies (5 unique matrices) ML LL vs. RAxML-NG 2.0.4 | 5 | 0/1/4 | — | — | −63.6 LL (med −45.9) |
+
+- **MSA wins (`v1.2.3`):** Ahead on 4 of 5 suites vs. MAFFT and MUSCLE 5.3 (and 3 of 4 protein suites vs. FAMSA 2.4.1): `Mattbench twilight` (SP 0.4010 vs. MUSCLE5 0.2305, +17.05 pp), `superfamily` (0.6962 vs. 0.5898, +10.64 pp), `Balifam 100` (vs. MUSCLE5 `-super5`: 27W/12T/20L, mean +0.0132), and `Rfam ncRNA` (11W/5T/4L, mean +0.0096).
+- **MSA losses (`v1.2.3`):** Behind on the 1,000-sequence Pfam suite (`Balifam 1000`, 56 families): trails FAMSA 2.4.1 (20W/4T/32L, mean SP −0.0510, TC −0.0811) and MUSCLE 5.3 `-super5` on 46 completed families (11W/6T/29L, mean SP −0.0858, 95% CI −0.1417 to −0.0375), with 11.252× column expansion vs. ClustalO 2.477× and FAMSA2 3.155×.
+- **Empirical tree losses (`v1.2.3`, bit-identical in `v1.2.4`):** Trails IQ-TREE 3.1.4 `-fast` on 8 of 9 unique matrices (9/10 incl. shared matrix), FastTree 2.2.0 on 7 of 10 (7/11), and RAxML-NG 2.0.4 on 4 of 5 (4/6). Largest deficits: `dna_404` (−4,862.9 LL vs. IQ-TREE3, −3,966.6 vs. FastTree2), `dna_994` (−2,136.4 vs. FastTree2), `dna_500` (−208.0 vs. IQ-TREE3), and `prot_140` (−45.9 vs. RAxML-NG). On simulated trees, leads `deep128_prot_indel` (0.0608 vs. RAxML-NG 0.0720, IQ-TREE3 0.0816) and ties FastTree2 on `scale_2000t_prot` (0.0546 vs. 0.0566), while trailing IQ-TREE3 on `lba4_felsenstein` (0.10 vs. 0.00) and `scale_500t_prot/dna` (0.0583/0.0805 vs. 0.0443/0.0664).
+- **Homology-gate nulls (`v1.2.3`):** 0/60 (0.0%) on shuffled protein/DNA nulls (N = 2, 16, 40), 0/20 on distinct-motif 15%-mutated tandem repeats, N = 1,024 random proteins passes (`homologous=False`, p = 0.135), and 4/100 on natural unrelated CATH folds (0/20 at N = 2/8/16; 2/20 at N = 40 and 64).
+
+### Structural protein and coding-DNA MSA (Internal Panel, v1.2.0)
 
 ![CLADON structural MSA benchmarks](figures/fig1_structural_msa_benchmarks.png)
 
@@ -86,7 +117,7 @@ Every CLADON number uses the default `Cladon().align()` / `Cladon().infer_tree()
 
 Scores are SP / TC. The two synthetic large-N rows expand the 14-sequence structural cores with 15–45% uniform substitution and a 25% chance of a 3-aa deletion; note that v1.2.0 yields 7,561 and 19,362 total columns respectively (over-gapping that SP does not penalize; see Limitations).
 
-### Phylogenetic trees
+### Phylogenetic trees (Simulated Internal Panel, v1.2.0 — see Independent Open Benchmark above for empirical trees)
 
 ![CLADON phylogeny and nucleotide/codon benchmarks](figures/fig2_phylo_accuracy_speed.png)
 
