@@ -474,7 +474,7 @@ class MSAResult:
     homology_p: float
     stats: Dict[str, object] = field(default_factory=dict)
 
-    def to_fasta(self, path: str) -> None:
+    def to_fasta(self, path: str | os.PathLike[str]) -> None:
         write_fasta(path, list(zip(self.names, self.aligned_seqs)))
 
 
@@ -787,7 +787,7 @@ class Cladon:
         struct_3di: Optional[Dict[str, str] | str] = None,
     ) -> MSAResult:
         t0 = time.perf_counter()
-        if isinstance(records, str):
+        if isinstance(records, (str, os.PathLike)):
             records = parse_fasta(records)
 
         if alphabet == "codon":
@@ -857,7 +857,7 @@ class Cladon:
                 q3, zp_f32, zp_f16, qp, encoder_used, mmap_path = self._encode_proteins(offsets, aa_flat)
                 # Direct experimental/AlphaFold 3Di structure input override!
                 if struct_3di is not None:
-                    s3_map = dict(parse_fasta(struct_3di)) if isinstance(struct_3di, str) else dict(struct_3di)
+                    s3_map = dict(parse_fasta(struct_3di)) if isinstance(struct_3di, (str, os.PathLike)) else dict(struct_3di)
                     # Map by any original name matching each unique representative
                     rep_map: Dict[str, str] = {}
                     for uid, orig_idxs in enumerate(ds.unique_to_origs):
@@ -1008,12 +1008,12 @@ class Cladon:
             ex_recs = list(zip(existing.names, existing.aligned_seqs))
             if alphabet == "auto":
                 alphabet = existing.alphabet
-        elif isinstance(existing, str):
+        elif isinstance(existing, (str, os.PathLike)):
             ex_recs = parse_fasta(existing)
         else:
             ex_recs = list(existing)
 
-        if isinstance(new_records, str):
+        if isinstance(new_records, (str, os.PathLike)):
             new_recs = parse_fasta(new_records)
         else:
             new_recs = list(new_records)
@@ -1228,7 +1228,7 @@ class Cladon:
             alphabet = aligned.alphabet
             homologous = aligned.homologous
             col_gamma = aligned.col_reliability.astype(np.float64)
-        elif isinstance(aligned, str):
+        elif isinstance(aligned, (str, os.PathLike)):
             records = parse_fasta(aligned)
         else:
             records = list(aligned)
