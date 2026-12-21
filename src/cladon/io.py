@@ -1,7 +1,6 @@
 """Canonical sequence I/O, SHA-256 deduplication, 64-bit vectorized encoding, ORF detection, and Eulerian decoys."""
 from __future__ import annotations
 import contextlib
-import gzip
 import hashlib
 import io
 import math
@@ -83,11 +82,12 @@ def parse_fasta(path: str | os.PathLike[str]) -> List[Tuple[str, str]]:
                     break
                 head += more
             stream = io.BufferedReader(_PrefixReader(head, fb))
-        bin_stream = (
-            stack.enter_context(gzip.GzipFile(fileobj=stream, mode="rb"))
-            if head == b"\x1f\x8b"
-            else stream
-        )
+        if head == b"\x1f\x8b":
+            import gzip
+
+            bin_stream = stack.enter_context(gzip.GzipFile(fileobj=stream, mode="rb"))
+        else:
+            bin_stream = stream
         f = stack.enter_context(io.TextIOWrapper(bin_stream, encoding="utf-8", errors="replace"))
         for line in f:
             line = line.strip()

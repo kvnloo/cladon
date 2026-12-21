@@ -97,3 +97,19 @@ def test_parse_fasta_rejects_corrupt_or_truncated_gzip(tmp_path: Path):
     corrupt.write_bytes(b"\x1f\x8b\x08\x00not_a_valid_gzip_payload")
     with pytest.raises((EOFError, gzip.BadGzipFile, zlib.error, OSError)):
         parse_fasta(corrupt)
+
+
+def test_plain_fasta_parse_does_not_import_gzip(tmp_path: Path):
+    import subprocess
+    import sys
+
+    fa = tmp_path / "plain.fa"
+    fa.write_text(">s1\nACGTACGT\n", encoding="utf-8")
+    code = (
+        "import sys; from cladon.io import parse_fasta; "
+        f"recs = parse_fasta({str(fa)!r}); "
+        "assert recs == [('s1', 'ACGTACGT')]; "
+        "assert 'gzip' not in sys.modules, sorted(m for m in sys.modules if 'gzip' in m)"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
