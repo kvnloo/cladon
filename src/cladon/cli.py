@@ -35,6 +35,7 @@ def main(argv=None) -> int:
     p_tr.add_argument("-o", "--output", required=True, help="Output Newick treefile")
     p_tr.add_argument("--alphabet", choices=["auto", "protein", "dna", "rna"], default="auto")
     p_tr.add_argument("--collapse-polytomies", action="store_true", help="Collapse unsupported branches to polytomies")
+    p_tr.add_argument("--indel", action="store_true", help="Enable column-order-invariant auxiliary binary indel channel (default: gaps treated as missing data)")
     p_tr.add_argument("--no-indel", action="store_true", help="Disable internal run-length-conserved indel model")
     p_tr.add_argument("--c20", action="store_true", help="Enable observed-structure C20 conditional AA matrices")
     p_tr.add_argument("--stats-json", default=None, help="Optional JSON path for tree statistics")
@@ -73,7 +74,7 @@ def main(argv=None) -> int:
 
     if args.cmd == "tree":
         cl = Cladon()
-        tr = cl.infer_tree(args.input, alphabet=args.alphabet, use_indel_model=not args.no_indel,
+        tr = cl.infer_tree(args.input, alphabet=args.alphabet, use_indel_model=bool(getattr(args, 'indel', False) and not args.no_indel),
                            use_c20_model=args.c20, collapse_polytomies=args.collapse_polytomies)
         with open(args.output, "w") as f:
             f.write(tr.newick + "\n")

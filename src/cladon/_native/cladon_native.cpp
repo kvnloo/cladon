@@ -1,3 +1,4 @@
+#include <chrono>
 #include "cladon_encoder.hpp"
 #include "cladon_msa_core.hpp"
 #include "cladon_phylo_core.hpp"
@@ -140,6 +141,46 @@ int cladon_encode_batch(
 //     Writes out_stats4 = [p_val, z_val, null_mu, null_sd].
 //   mode == 1 (N >= 8): paired test comparing logZ(u_k, v_k) against the mean of 4 deterministic forward
 //     B=5 derangements for each pair k. Writes out_real[k] and out_null[k].
+
+// Exact Shannon-information CTMC quadrature nodes: invert normalized mutual information
+//   rho(t) = I(t) / H(pi) = (sum_{a,b} pi_a P_{ab}(t) log(P_{ab}(t) / pi_b)) / (-sum_a pi_a log pi_a)
+// at universal 1- and 2-e-folding retention (e^-1, e^-2) directly from the CTMC eigensystem (ZERO alphabet switch!).
+static inline void ctmc_mi_quadrature_nodes(
+    int A_dim, const double* pi, const double* evals, const double* U, const double* Uinv,
+    double& t_near_out, double& t_far_out
+) {
+    double H = 0.0;
+    for (int a = 0; a < A_dim; ++a) if (pi[a] > 1e-15) H -= pi[a] * std::log(pi[a]);
+    if (H <= 1e-12) { t_near_out = 0.5; t_far_out = 1.5; return; }
+    std::vector<double> ex(A_dim);
+    auto eval_rho = [&](double t) -> double {
+        for (int k = 0; k < A_dim; ++k) ex[k] = std::exp(evals[k] * t);
+        double I = 0.0;
+        for (int a = 0; a < A_dim; ++a) {
+            double pa = pi[a];
+            if (pa <= 1e-15) continue;
+            for (int b = 0; b < A_dim; ++b) {
+                double pb = pi[b];
+                if (pb <= 1e-15) continue;
+                double pab = 0.0;
+                for (int k = 0; k < A_dim; ++k) pab += U[a * A_dim + k] * ex[k] * Uinv[k * A_dim + b];
+                if (pab > 1e-15) I += pa * pab * std::log(pab / pb);
+            }
+        }
+        return I / H;
+    };
+    auto inv_rho = [&](double target) -> double {
+        double lo = 1e-4, hi = 20.0;
+        for (int it = 0; it < 36; ++it) {
+            double mid = 0.5 * (lo + hi);
+            if (eval_rho(mid) > target) lo = mid; else hi = mid;
+        }
+        return 0.5 * (lo + hi);
+    };
+    t_near_out = inv_rho(std::exp(-1.0));
+    t_far_out  = inv_rho(std::exp(-2.0));
+}
+
 int cladon_score_forward_block_null(
     int n_pairs,
     const int* u_ids, const int* v_ids,
@@ -178,8 +219,8 @@ int cladon_score_forward_block_null(
         m_3di.U.assign(U_3di, U_3di + 400);
         m_3di.Uinv.assign(Uinv_3di, Uinv_3di + 400);
     }
-    double t_near = is_dna ? 0.30 : 0.55;
-    double t_far  = is_dna ? 0.90 : 1.90;
+    double t_near = 0.5, t_far = 1.5;
+    ctmc_mi_quadrature_nodes(A_dim, pi_seq, ev_seq, U_seq, Uinv_seq, t_near, t_far);
     std::vector<float> M_seq_n, M_seq_f, M_3di_n, M_3di_f;
     compute_M_ratio(m_seq, t_near, M_seq_n);
     compute_M_ratio(m_seq, t_far,  M_seq_f);
@@ -695,8 +736,10 @@ int cladon_run_msa(
     std::vector<SparsePost> posts(n_edges);
     std::vector<float> edge_w(n_edges, 1.0f);
     double sum_beta = 0.0;
-    const int tb_near = is_dna ? t_to_bin(0.30) : t_to_bin(0.55);
-    const int tb_far  = is_dna ? t_to_bin(0.90) : t_to_bin(1.90);
+    double t_near_mi = 0.5, t_far_mi = 1.5;
+    ctmc_mi_quadrature_nodes(A_dim, pi_seq, ev_seq, U_seq, Uinv_seq, t_near_mi, t_far_mi);
+    const int tb_near = t_to_bin(t_near_mi);
+    const int tb_far  = t_to_bin(t_far_mi);
 
     #pragma omp parallel for schedule(dynamic) reduction(+:sum_beta)
     for (int e = 0; e < n_edges; ++e) {
@@ -862,7 +905,7 @@ int cladon_run_msa(
                 for (int jj = ii + 1; jj < na; ++jj) {
                     int cj = active[jj];
                     double d = C_dist[(size_t)ci * tot_nodes + cj];
-                    if (d < best_d - 1e-12 || (std::fabs(d - best_d) <= 1e-12 &&
+                    if (d < best_d || (d == best_d &&
                         std::make_pair(std::min(min_id[ci], min_id[cj]), std::max(min_id[ci], min_id[cj])) <
                         std::make_pair(std::min(min_id[active[bi]], min_id[active[bj]]), std::max(min_id[active[bi]], min_id[active[bj]])))) {
                         best_d = d; bi = ii; bj = jj;
@@ -1781,7 +1824,24 @@ int cladon_infer_tree(
     }
 
     // 2. Setup Felsenstein ML Engine (lean uint8 tips + FP32 internal CLVs for N > 2000!)
+    FILE* stage_fp = nullptr;
+    auto stage_t0 = std::chrono::steady_clock::now();
+    auto stage_tprev = stage_t0;
+    if (const char* slp = std::getenv("CLADON_STAGE_LOG"); slp && slp[0]) {
+        stage_fp = std::fopen(slp, "w");
+    }
+    auto log_stage = [&](const char* name, double ll_val, int64_t c1 = 0, int64_t c2 = 0) {
+        if (!stage_fp) return;
+        auto now = std::chrono::steady_clock::now();
+        double dt = std::chrono::duration<double>(now - stage_tprev).count();
+        double el = std::chrono::duration<double>(now - stage_t0).count();
+        std::fprintf(stage_fp, "STAGE\t%s\t%.4f\t%.4f\t%.6f\t%lld\t%lld\n", name, dt, el, ll_val, (long long)c1, (long long)c2);
+        std::fflush(stage_fp);
+        stage_tprev = now;
+    };
     PhyloMLEngine eng;
+    eng.stage_log_fp = stage_fp;
+    eng.stage_t0 = stage_t0;
     auto load_cand = [&](int cid) {
         eng.model.S = S_dim;
         eng.model.pi.assign(cand_pi + (size_t)cid * S_dim, cand_pi + (size_t)(cid + 1) * S_dim);
@@ -1852,7 +1912,7 @@ int cladon_infer_tree(
             std::vector<double> r_hat;
             sub_eng.compute_col_post_mean_rates(T_sub, r_hat);
             std::vector<double> cat8_w;
-            PhyloMLEngine::make_gamma4_rates(alpha_init, cat8_rates, cat8_w, 8);
+            PhyloMLEngine::make_gamma4_rates(alpha_init, cat8_rates, cat8_w, 20);
             col_rate_cls.resize(M, 0);
             for (int c = 0; c < M; ++c) {
                 int best_rc = 0;
@@ -1895,6 +1955,11 @@ int cladon_infer_tree(
         bme_refine_large_tree(T, M, S_dim, aln, &eng.model, 4, 10, alpha_init);
     }
 
+    // Pure hardware memory guard: if FP64 CLVs would exceed 2 GiB (e.g. 270k-site phylogenomic supermatrices),
+    // store CLVs in FP32 to halve RAM and double cache/DRAM bandwidth (exact same likelihood equation).
+    if (!eng.use_f32_clv && (size_t)(2 * N) * 2ULL * (size_t)eng.P * (size_t)eng.R * (size_t)S_dim * sizeof(double) > (2ULL << 30)) {
+        eng.use_f32_clv = true;
+    }
     eng.alloc_clvs(T);
 
     // 4. For N <= 1200, run BIC model selection on the start tree, then BME-SPR if N > 128.
@@ -1915,6 +1980,21 @@ int cladon_infer_tree(
     if (N > 128 && N <= 1200) {
         bme_refine_large_tree(T, M, S_dim, aln, &eng.model, (N > 1000) ? 4 : 2, 10, alpha_init);
         eng.invalidate_all();
+    }
+    if (N >= 16 && !large_n) {
+        double ll_bionj = 0.0;
+        for (int p = 0; p < 2; ++p) for (int e = 0; e < (int)T.edges.size(); ++e) ll_bionj = eng.optimize_branch(T, e, 2);
+        int tb_nni = (eng.P <= 32768) ? 8 : 1;
+        for (int r = 0; r < tb_nni; ++r) { double prev = ll_bionj; int sw = eng.nni_sweep(T, ll_bionj, false); if (sw == 0 || (ll_bionj - prev) <= std::max(1e-2, 1e-5 * std::fabs(ll_bionj))) break; }
+        UnrootedTree T_mp = build_fitch_mp_tree(N, M, S_dim, aln);
+        if ((int)T_mp.edges.size() == (int)T.edges.size()) {
+            eng.invalidate_all();
+            double ll_mp = 0.0;
+            for (int p = 0; p < 2; ++p) for (int e = 0; e < (int)T_mp.edges.size(); ++e) ll_mp = eng.optimize_branch(T_mp, e, 2);
+            for (int r = 0; r < tb_nni; ++r) { double prev = ll_mp; int sw = eng.nni_sweep(T_mp, ll_mp, false); if (sw == 0 || (ll_mp - prev) <= std::max(1e-2, 1e-5 * std::fabs(ll_mp))) break; }
+            if (ll_mp > ll_bionj) T = std::move(T_mp);
+            eng.invalidate_all();
+        }
     }
     g_last_phylo.best_model_idx = best_cid;
 
@@ -1971,27 +2051,84 @@ int cladon_infer_tree(
         cur_ll = eng.edge_loglik(T, 0, T.edges[0].length);
     }
 
-    // 6. ML NNI + SPR topology search
+    log_stage("starts_and_setup", cur_ll, N, M);
+    // 6. Unified self-stopping ML NNI + O(1) zero-copy 2-hop SPR + self-widening lazy ML SPR
     int tot_nni = 0, tot_spr = 0;
-    int max_nni_rounds = large_n ? 12 : ((N > 400) ? 12 : 16);
-    for (int r = 0; r < max_nni_rounds; ++r) {
-        int sw = eng.nni_sweep(T, cur_ll, r < 2);
-        tot_nni += sw;
-        if (sw == 0) break;
-    }
-    if (N <= 128) {
-        for (int s = 0; s < 3; ++s) {
-            int mv = eng.spr_sweep(T, cur_ll, 5);
-            tot_spr += mv;
-            if (mv == 0) break;
-            for (int r = 0; r < 6; ++r) {
-                int sw = eng.nni_sweep(T, cur_ll, r == 0);
-                tot_nni += sw;
-                if (sw == 0) break;
+    auto ll_tol = [&](double ll) -> double { return std::max(1e-3, 1e-7 * std::fabs(ll)); };
+    bool cat_refreshed = false;
+    auto run_nni_until_converged = [&](bool polish_first) {
+        for (int r = 0; r < 64; ++r) {
+            double prev_ll = cur_ll;
+            int sw = eng.nni_sweep(T, cur_ll, polish_first && (r < 2));
+            tot_nni += sw;
+            // On the named megascale CAT20 path (N > 2,000), refresh per-site rate classes on the full tree once NNI settles
+            if (large_n && use_cat8 && !cat_refreshed && (r == 5 || sw == 0)) {
+                cat_refreshed = true;
+                std::vector<int> new_cls;
+                eng.refresh_cat_rates_full_tree(T, cat8_rates, new_cls);
+                if ((int)new_cls.size() == M) {
+                    eng.setup_patterns(
+                        N, M, S_dim, aln, col_gamma,
+                        (use_c20_model && S_dim == 20 && col_struct_cls) ? col_struct_cls : nullptr,
+                        new_cls.data()
+                    );
+                    if (!use_indel_model) eng.has_aux_indel = false;
+                    eng.alloc_clvs(T);
+                    cur_ll = eng.edge_loglik(T, 0, T.edges[0].length);
+                    continue;
+                }
             }
+            if (sw == 0 || (cur_ll - prev_ll) <= ll_tol(cur_ll)) break;
+        }
+    };
+    run_nni_until_converged(true);
+    log_stage("initial_nni", cur_ll, tot_nni, 0);
+    // Fast O(1) zero-copy 2-hop SPR sweep runs on EVERY size (both FP64 and named megascale FP32 CAT20!)
+    {
+        int spr2_cap = large_n ? 1000 : -1;
+        for (int s = 0; s < (large_n ? 1 : 4); ++s) {
+            double prev_ll = cur_ll;
+            int mv = eng.spr2_sweep(T, cur_ll, spr2_cap);
+            tot_spr += mv;
+            if (mv == 0 || (cur_ll - prev_ll) <= std::max(1e-3, 1e-6 * std::fabs(cur_ll))) break;
+            run_nni_until_converged(true);
+        }
+    }
+    log_stage("spr2", cur_ll, tot_spr, 0);
+    if (!large_n) {
+        // Scale-invariant self-widening lazy ML-SPR starting at r=3 (beyond 2-hop SPR!),
+        // widening r -> r+1 ONLY while the shell's gain exceeds max(1.0, 2e-5 * |LL|).
+        int cur_rad = 3;
+        int empty_shells = 0;
+        const double spr_round_tol = std::max(1e-3, 1e-6 * std::fabs(cur_ll));
+        for (;;) {
+            double rad_start_ll = cur_ll;
+            int rad_moves = 0;
+            int64_t rad_evals = 0;
+            std::vector<uint8_t> active((size_t)T.edges.size(), 1), next_active;
+            for (int s = 0; s < 4; ++s) {
+                double prev_ll = cur_ll;
+                int min_r = (s == 0 && cur_rad > 3) ? cur_rad : 3;
+                int mv = eng.spr_sweep(T, cur_ll, cur_rad, (s == 0) ? nullptr : &active, &next_active, min_r, &rad_evals);
+                tot_spr += mv;
+                rad_moves += mv;
+                if (mv == 0 || (cur_ll - prev_ll) <= spr_round_tol) break;
+                run_nni_until_converged(true);
+                active.swap(next_active);
+            }
+            double rad_dll = cur_ll - rad_start_ll;
+            if (stage_fp) { char rbuf[32]; std::snprintf(rbuf, sizeof(rbuf), "spr_r%d", cur_rad); log_stage(rbuf, cur_ll, rad_evals, rad_moves); }
+            if (rad_moves == 0 || rad_dll <= std::max(1.0, 2e-5 * std::fabs(cur_ll))) {
+                empty_shells++;
+                if (empty_shells >= 2 || rad_evals > 4000) break;
+            } else {
+                empty_shells = 0;
+            }
+            cur_rad++;
         }
     }
 
+    log_stage("spr_done", cur_ll, tot_spr, tot_nni);
     // Re-polish Gamma alpha after topology changes (skip redundant 2nd full pass on megascale N>2000)
     if (!large_n) {
         double lo = std::log(std::max(0.12, best_alpha * 0.4));
@@ -2029,6 +2166,7 @@ int cladon_infer_tree(
     g_last_phylo.n_spr = tot_spr;
     g_last_phylo.used_c20 = eng.has_c20 ? 1 : 0;
     g_last_phylo.used_indel = eng.has_aux_indel ? 1 : 0;
+    if (stage_fp) { log_stage("support_and_done", cur_ll, tot_nni, tot_spr); std::fclose(stage_fp); }
     return 0;
 }
 

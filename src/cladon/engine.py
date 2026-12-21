@@ -482,7 +482,7 @@ class MSAResult:
 class PhyloResult:
     newick: str
     loglik: float
-    c_hac: float
+    c_hac: float  # Retained at 1.0 for backwards compatibility (v1.4.0 uses nonparametric RELL support)
     gamma_alpha: float
     homologous: Optional[bool]
     stats: Dict[str, object] = field(default_factory=dict)
@@ -509,6 +509,48 @@ def _translate_codon_seq(dna: str, frame: int = 0) -> Tuple[str, List[str], str,
     tail = body[3 * n_cod:]
     prot = "".join(_CODON_TABLE.get(c.replace("U", "T"), "X") for c in codons)
     return prot, codons, lead, tail
+
+
+
+_DNA_RC_TRANS = str.maketrans("ACGTUacgtuMRWSYKVHDBmrwsykvhdb", "TGCAAtgcaaKYWSRMBDHVkywsrmbdhv")
+
+
+def _revcomp_dna(seq: str) -> str:
+    return seq.translate(_DNA_RC_TRANS)[::-1]
+
+
+def _should_canonicalize_rc(seqs: Sequence[str]) -> bool:
+    """Return True iff the multiset of reverse-complemented sequences strictly precedes the forward multiset."""
+    fwd = sorted(s.upper().replace("U", "T") for s in seqs)
+    rc = sorted(_revcomp_dna(s.upper().replace("U", "T")) for s in seqs)
+    return rc < fwd
+
+
+
+
+def _should_canonicalize_rc_aligned(seqs: Sequence[str]) -> bool:
+    """Simultaneously row-order AND column-order invariant strand canonicalizer for aligned DNA.
+    Compares sorted per-column (nA, nC, nG, nT) count multisets against their exact RC swap (nT, nG, nC, nA),
+    tie-breaking by sorted per-taxon (nA, nC, nG, nT) multisets. Strictly invariant to EVERY row and column
+    permutation, and swaps exactly under full-alignment reverse complement."""
+    if not seqs:
+        return False
+    aln = encode_aligned_matrix_uint8(list(seqs), "dna", distinguish_ambiguous=True)
+    cA = np.sum(aln == 0, axis=0)
+    cC = np.sum(aln == 1, axis=0)
+    cG = np.sum(aln == 2, axis=0)
+    cT = np.sum(aln == 3, axis=0)
+    fwd_cols = sorted(zip(cA.tolist(), cC.tolist(), cG.tolist(), cT.tolist()))
+    rc_cols = sorted(zip(cT.tolist(), cG.tolist(), cC.tolist(), cA.tolist()))
+    if rc_cols != fwd_cols:
+        return rc_cols < fwd_cols
+    rA = np.sum(aln == 0, axis=1)
+    rC = np.sum(aln == 1, axis=1)
+    rG = np.sum(aln == 2, axis=1)
+    rT = np.sum(aln == 3, axis=1)
+    fwd_rows = sorted(zip(rA.tolist(), rC.tolist(), rG.tolist(), rT.tolist()))
+    rc_rows = sorted(zip(rT.tolist(), rG.tolist(), rC.tolist(), rA.tolist()))
+    return rc_rows < fwd_rows
 
 
 class Cladon:
@@ -758,11 +800,46 @@ class Cladon:
             if det in ("dna", "rna"):
                 is_coding, best_frame, orf_p = detect_coding_orf(raw_seqs, alpha=self._NULL_ALPHA)
                 if is_coding:
+                    if best_frame >= 3:
+                        rc_recs = [(nm, _revcomp_dna(sq)) for nm, sq in records]
+                        rc_res = self._align_codon_mode(
+                            rc_recs, frame=best_frame - 3, run_null_calibration=run_null_calibration,
+                            auto_detected=True, orf_p=orf_p,
+                        )
+                        st_rc = dict(rc_res.stats)
+                        st_rc["orf_strand"] = "-"
+                        return MSAResult(
+                            names=rc_res.names,
+                            aligned_seqs=[_revcomp_dna(s) for s in rc_res.aligned_seqs],
+                            alphabet=rc_res.alphabet,
+                            col_reliability=rc_res.col_reliability[::-1].copy(),
+                            homologous=rc_res.homologous,
+                            homology_z=rc_res.homology_z,
+                            homology_p=rc_res.homology_p,
+                            stats=st_rc,
+                        )
                     return self._align_codon_mode(
                         records, frame=best_frame, run_null_calibration=run_null_calibration,
                         auto_detected=True, orf_p=orf_p,
                     )
             alphabet = det
+
+        # Exact Z_2 canonical-strand symmetry for unstranded non-coding DNA:
+        # Both X and revcomp(X) map to the identical canonical multiset min(X, revcomp(X)),
+        # yielding exact 0 differing residue pairs (Jaccard == 1.0) and identical homology_p!
+        if alphabet == "dna" and len(records) >= 2 and _should_canonicalize_rc([r[1] for r in records]):
+            rc_records = [(nm, _revcomp_dna(sq)) for nm, sq in records]
+            rc_res = self.align(rc_records, alphabet="dna", run_null_calibration=run_null_calibration, struct_3di=struct_3di)
+            return MSAResult(
+                names=rc_res.names,
+                aligned_seqs=[_revcomp_dna(s) for s in rc_res.aligned_seqs],
+                alphabet=rc_res.alphabet,
+                col_reliability=rc_res.col_reliability[::-1].copy(),
+                homologous=rc_res.homologous,
+                homology_z=rc_res.homology_z,
+                homology_p=rc_res.homology_p,
+                stats=rc_res.stats,
+            )
 
         ds = canonicalize_sequences(records, alphabet=alphabet)
         N = len(ds.unique_seqs)
@@ -900,7 +977,7 @@ class Cladon:
                 "used_direct_3di": used_direct_3di,
                 "scaling_path": spanner_mode,
                 "n_seqs": len(ds.orig_names),
-                "n_unique": N,
+                "n_unique": N, "homology_status": ("no_homology_detected" if homologous is False else ("homologous" if homologous is True else "not_tested")),
                 "n_cols": M,
                 "n_spanner_edges": len(eu),
                 "mean_col_reliability": round(mean_gamma, 4),
@@ -1138,10 +1215,10 @@ class Cladon:
         self,
         aligned: MSAResult | Sequence[Tuple[str, str]] | str,
         alphabet: str = "auto",
-        use_indel_model: bool = True,
+        use_indel_model: bool = False,
         use_c20_model: bool = False,
         collapse_polytomies: bool = False,
-        min_support_collapse: float = 0.50,
+        min_support_collapse: float = 0.95,
     ) -> PhyloResult:
         t0 = time.perf_counter()
         homologous: Optional[bool] = None
@@ -1177,18 +1254,32 @@ class Cladon:
             return PhyloResult(newick=star, loglik=0.0, c_hac=1.0, gamma_alpha=float("nan"), homologous=False,
                                stats={"time_s": round(time.perf_counter() - t0, 4), "collapsed_null_star": 1})
 
-        items = []
-        for nm, sq in zip(names_raw, seqs_raw):
-            ug = sq.replace("-", "").replace(".", "")
-            ug_canon = ug.replace("U", "T") if alphabet in ("dna", "rna") else ug
-            h = hashlib.sha256(ug_canon.encode("ascii", errors="replace")).digest()
-            items.append((h, len(ug_canon), ug_canon, nm, sq))
-        items.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
+        # Exact Z_2 canonical-strand symmetry for reversible DNA ML phylogeny:
+        if alphabet == "dna" and len(seqs_raw) >= 2 and _should_canonicalize_rc_aligned(seqs_raw):
+            seqs_raw = [_revcomp_dna(sq) for sq in seqs_raw]
+            if col_gamma is not None:
+                col_gamma = np.asarray(col_gamma, dtype=np.float64)[::-1].copy()
+
+        # Simultaneously row-order AND column-order invariant canonical taxon sorting:
+        n_tax = len(seqs_raw)
+        aln_tmp = encode_aligned_matrix_uint8(seqs_raw, alphabet, distinguish_ambiguous=True)
+        n_codes = 22 if alphabet == "protein" else 6
+        comp_keys = [tuple(int(c) for c in np.bincount(aln_tmp[i], minlength=n_codes)) for i in range(n_tax)]
+        order_comp = sorted(range(n_tax), key=lambda i: (comp_keys[i], names_raw[i]))
+        n_anc = min(n_tax, 64)
+        anc_mat = aln_tmp[order_comp[:n_anc]]
+        dist_sigs = []
+        for i in range(n_tax):
+            d_row = np.sum(anc_mat != aln_tmp[i][None, :], axis=1, dtype=np.int32)
+            d_row.sort()
+            dist_sigs.append(hashlib.sha256(d_row.tobytes()).digest())
+        items = [(comp_keys[i], dist_sigs[i], names_raw[i], seqs_raw[i]) for i in range(n_tax)]
+        items.sort(key=lambda x: (x[0], x[1], x[2]))
 
         N = len(items)
-        M = len(items[0][4]) if N > 0 else 0
-        canon_names = [x[3] for x in items]
-        canon_seqs  = [x[4] for x in items]
+        M = len(items[0][3]) if N > 0 else 0
+        canon_names = [x[2] for x in items]
+        canon_seqs  = [x[3] for x in items]
 
         is_prot = (alphabet == "protein")
         S_dim = 20 if is_prot else 4
@@ -1222,7 +1313,7 @@ class Cladon:
 
         col_struct_cls = None
         if is_prot and use_c20_model and N > 0 and M > 0:
-            ug_seqs = [x[2] for x in items]
+            ug_seqs = [x[3].replace("-", "").replace(".", "") for x in items]
             off, flat = encode_flat_uint8(ug_seqs, "protein")
             q3, _, _, _, _, mmp = self._encode_proteins(off, flat)
             if mmp and os.path.exists(mmp):
@@ -1288,7 +1379,7 @@ class Cladon:
                 "n_spr_moves": int(counts5[1]),
                 "used_c20": int(counts5[2]),
                 "used_indel": int(counts5[3]),
-                "tree_scaling_path": "bionj_g4_spr" if N <= 128 else ("bionj_bme_g4_nni" if N <= 1200 else ("landmark_bme_g4_nni" if N <= 2000 else ("landmark_bme_cat8_f32_nni" if (is_prot and not use_c20_model) else "landmark_bme_g2_f32_nni"))),
+                "tree_scaling_path": "bionj_g4_spr" if N <= 128 else ("bionj_fitch_ml_nni_spr" if N <= 1200 else ("landmark_bme_g4_nni" if N <= 2000 else ("landmark_bme_cat20_f32_nni" if (is_prot and not use_c20_model) else "landmark_bme_g2_f32_nni"))),
             },
         )
 
@@ -1333,10 +1424,10 @@ def infer_tree(
     *,
     alphabet: str = "auto",
     device: str = "auto",
-    use_indel_model: bool = True,
+    use_indel_model: bool = False,
     use_c20_model: bool = False,
     collapse_polytomies: bool = False,
-    min_support_collapse: float = 0.50,
+    min_support_collapse: float = 0.95,
 ) -> PhyloResult:
     return Cladon(device=device).infer_tree(
         aligned,

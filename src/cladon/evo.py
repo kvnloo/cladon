@@ -167,7 +167,7 @@ def compute_ml_distance_matrix(
             mask = vi & valid_mask[j]
             n_v = int(mask.sum())
             if n_v == 0:
-                D[i, j] = D[j, i] = 3.5
+                D[i, j] = D[j, i] = -1.0  # mark zero-overlap for data-driven imputation
                 continue
             a = ai[mask]
             b = aln_u8[j, mask]
@@ -184,4 +184,9 @@ def compute_ml_distance_matrix(
                     lt = np.log(t_grid[best_k]) + delta * (np.log(t_grid[best_k + 1]) - np.log(t_grid[best_k]))
                     t_hat = float(np.exp(lt))
             D[i, j] = D[j, i] = max(1e-5, t_hat)
+    missing = (D < 0.0)
+    if np.any(missing):
+        obs = D[(~missing) & (D > 0.0)]
+        fill = float(np.max(obs)) if obs.size > 0 else 1.0
+        D[missing] = fill
     return D

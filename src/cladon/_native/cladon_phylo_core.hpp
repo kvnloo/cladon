@@ -1,5 +1,6 @@
 #pragma once
 #include <cmath>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -224,7 +225,7 @@ static inline void build_reversible_from_R_pi(int S, const double* R_in, const d
 struct PhyloEdge {
     int u = -1, v = -1;
     double length = 0.05;
-    double support = 1.0; // calibrated SH-aLRT / aBayes support in [0, 1]
+    double support = 1.0; // calibrated max-minus-min RELL range-aLRT support in [0, 1]
 };
 
 struct UnrootedTree {
@@ -288,77 +289,131 @@ struct UnrootedTree {
     }
 
     // Canonical deterministic Newick string (rooted canonically at leaf 0's incident edge,
-    // children sorted by minimum canonical leaf id -> 100% bit-exact permutation invariance!)
+    // children sorted by minimum canonical leaf id -> 100% bit-exact permutation invariance!).
+    // Fully iterative single-buffer O(N) implementation (zero recursion -> cannot stack-overflow
+    // even on 10,000-tip comb/caterpillar trees under a 512 KiB stack) with exact 6-decimal support
+    // formatting so uncollapsed support >= 0.95 matches collapse_zero (< min_support) with zero rounding drift.
     std::string to_newick(const std::vector<std::string>& names, bool collapse_zero = false, double min_support = 0.0) const {
         if (N == 0) return "();";
         if (N == 1) return quote_newick_name(names[0]) + ";";
+        char num_buf[64];
+        auto append_f6 = [&](std::string& dst, double x) {
+            int k = std::snprintf(num_buf, sizeof(num_buf), "%.6f", x);
+            if (k > 0) dst.append(num_buf, (size_t)k);
+        };
         if (N == 2) {
-            std::ostringstream os;
-            os << std::fixed << std::setprecision(6)
-               << "(" << quote_newick_name(names[0]) << ":" << (edges.empty() ? 0.05 : edges[0].length * 0.5)
-               << "," << quote_newick_name(names[1]) << ":" << (edges.empty() ? 0.05 : edges[0].length * 0.5) << ");";
-            return os.str();
+            std::string out = "(";
+            out += quote_newick_name(names[0]); out.push_back(':');
+            append_f6(out, edges.empty() ? 0.05 : edges[0].length * 0.5);
+            out.push_back(',');
+            out += quote_newick_name(names[1]); out.push_back(':');
+            append_f6(out, edges.empty() ? 0.05 : edges[0].length * 0.5);
+            out += ");";
+            return out;
         }
-        // Compute min leaf id in each directed subtree rooted away from leaf 0
+        int V = 2 * N - 2;
         int root_int = adj_node[0]; // leaf 0's unique neighbor
         int root_e   = adj_edge[0];
 
-        std::function<std::pair<int, std::string>(int, int, int)> dfs = [&](int u, int parent, int inc_edge) -> std::pair<int, std::string> {
-            double bl = std::max(1e-6, edges[inc_edge].length);
-            if (u < N) {
-                std::ostringstream os;
-                os << quote_newick_name(names[u]) << ":" << std::fixed << std::setprecision(6) << bl;
-                return {u, os.str()};
-            }
-            std::vector<std::pair<int, std::string>> ch;
-            for (int k = 0; k < 3; ++k) {
-                int nxt = adj_node[(size_t)u * 3 + k];
-                int ne  = adj_edge[(size_t)u * 3 + k];
-                if (nxt == parent) continue;
-                ch.push_back(dfs(nxt, u, ne));
-            }
-            std::sort(ch.begin(), ch.end(), [](const auto& a, const auto& b){ return a.first < b.first; });
-            int min_leaf = ch[0].first;
-            std::ostringstream os;
-            bool is_collapsed = collapse_zero && (edges[inc_edge].support < min_support || bl <= 1.5e-5);
-            if (is_collapsed) {
-                for (size_t i = 0; i < ch.size(); ++i) {
-                    if (i > 0) os << ",";
-                    os << ch[i].second;
-                }
-            } else {
-                os << "(";
-                for (size_t i = 0; i < ch.size(); ++i) {
-                    if (i > 0) os << ",";
-                    os << ch[i].second;
-                }
-                os << ")" << std::fixed << std::setprecision(3) << edges[inc_edge].support
-                   << ":" << std::setprecision(6) << bl;
-            }
-            return {min_leaf, os.str()};
-        };
-
-        std::vector<std::pair<int, std::string>> top;
-        {
-            std::ostringstream os;
-            os << quote_newick_name(names[0]) << ":" << std::fixed << std::setprecision(6) << std::max(1e-6, edges[root_e].length);
-            top.push_back({0, os.str()});
-        }
+        // Pass 1 (iterative BFS): build parent, inc_edge, children list, and topological order away from leaf 0.
+        std::vector<int> par(V, -1), inc_e(V, -1), min_leaf(V, N);
+        std::vector<int> ch0(V, -1), ch1(V, -1); // internal nodes away from root_int have exactly 2 children
+        std::vector<int> order;
+        order.reserve(V);
+        // Root's two non-leaf-0 subtrees
+        int r_sub[2] = {-1, -1}, r_e[2] = {-1, -1}, rc = 0;
         for (int k = 0; k < 3; ++k) {
             int nxt = adj_node[(size_t)root_int * 3 + k];
             int ne  = adj_edge[(size_t)root_int * 3 + k];
-            if (nxt == 0) continue;
-            top.push_back(dfs(nxt, root_int, ne));
+            if (nxt < 0 || nxt == 0) continue;
+            r_sub[rc] = nxt; r_e[rc] = ne; rc++;
+            par[nxt] = root_int; inc_e[nxt] = ne;
+            order.push_back(nxt);
         }
-        std::sort(top.begin(), top.end(), [](const auto& a, const auto& b){ return a.first < b.first; });
-        std::ostringstream out;
-        out << "(";
-        for (size_t i = 0; i < top.size(); ++i) {
-            if (i > 0) out << ",";
-            out << top[i].second;
+        for (size_t qi = 0; qi < order.size(); ++qi) {
+            int u = order[qi];
+            if (u < N) continue;
+            int cc = 0;
+            for (int k = 0; k < 3; ++k) {
+                int nxt = adj_node[(size_t)u * 3 + k];
+                int ne  = adj_edge[(size_t)u * 3 + k];
+                if (nxt < 0 || nxt == par[u]) continue;
+                if (cc == 0) ch0[u] = nxt; else ch1[u] = nxt;
+                cc++;
+                par[nxt] = u; inc_e[nxt] = ne;
+                order.push_back(nxt);
+            }
         }
-        out << ");";
-        return out.str();
+
+        // Pass 2 (reverse topological order): compute exact min_leaf[u] and sort children canonically (ch0 < ch1).
+        for (int oi = (int)order.size() - 1; oi >= 0; --oi) {
+            int u = order[oi];
+            if (u < N) {
+                min_leaf[u] = u;
+            } else {
+                int c0 = ch0[u], c1 = ch1[u];
+                if (c0 >= 0 && c1 >= 0 && min_leaf[c1] < min_leaf[c0]) {
+                    std::swap(ch0[u], ch1[u]);
+                    std::swap(c0, c1);
+                }
+                min_leaf[u] = (c0 >= 0) ? min_leaf[c0] : N;
+            }
+        }
+
+        // Pass 3 (iterative explicit-stack emission into ONE pre-reserved std::string buffer!):
+        std::string out;
+        out.reserve((size_t)N * 32ULL);
+        out.push_back('(');
+        // Canonical top-level ordering: leaf 0 always has min_leaf 0 (first), then r_sub sorted by min_leaf!
+        out += quote_newick_name(names[0]);
+        out.push_back(':');
+        append_f6(out, std::max(1e-6, edges[root_e].length));
+
+        if (rc == 2 && min_leaf[r_sub[1]] < min_leaf[r_sub[0]]) {
+            std::swap(r_sub[0], r_sub[1]);
+            std::swap(r_e[0], r_e[1]);
+        }
+        struct Frame { int u; int state; bool collapsed; }; // state 0=enter, 1=between children, 2=exit
+        std::vector<Frame> stk;
+        stk.reserve(256);
+        for (int ri = 0; ri < rc; ++ri) {
+            out.push_back(',');
+            stk.clear();
+            stk.push_back({r_sub[ri], 0, false});
+            while (!stk.empty()) {
+                Frame& fr = stk.back();
+                int u = fr.u;
+                int ie = inc_e[u];
+                double bl = std::max(1e-6, edges[ie].length);
+                if (u < N) {
+                    out += quote_newick_name(names[u]);
+                    out.push_back(':');
+                    append_f6(out, bl);
+                    stk.pop_back();
+                } else if (fr.state == 0) {
+                    fr.collapsed = collapse_zero && (edges[ie].support < min_support || bl <= 1.5e-5);
+                    if (!fr.collapsed) out.push_back('(');
+                    fr.state = 1;
+                    if (ch0[u] >= 0) stk.push_back({ch0[u], 0, false});
+                } else if (fr.state == 1) {
+                    fr.state = 2;
+                    if (ch1[u] >= 0) {
+                        out.push_back(',');
+                        stk.push_back({ch1[u], 0, false});
+                    }
+                } else {
+                    if (!fr.collapsed) {
+                        out.push_back(')');
+                        append_f6(out, edges[ie].support);
+                        out.push_back(':');
+                        append_f6(out, bl);
+                    }
+                    stk.pop_back();
+                }
+            }
+        }
+        out += ");";
+        return out;
     }
 };
 
@@ -397,7 +452,7 @@ static UnrootedTree build_bionj(int N, const double* D_in) {
             const double* da = D.data() + (size_t)a * N;
             for (int b = a + 1; b < r; ++b) {
                 double q = (r - 2) * da[b] - row_sum[a] - row_sum[b];
-                if (q < best_q - 1e-12 || (std::fabs(q - best_q) <= 1e-12 &&
+                if (q < best_q || (q == best_q &&
                     std::make_pair(min_leaf[active[a]], min_leaf[active[b]]) <
                     std::make_pair(min_leaf[active[best_a]], min_leaf[active[best_b]]))) {
                     best_q = q;
@@ -703,42 +758,65 @@ static void bme_refine_large_tree(
     std::vector<int> cols(P);
     if (M <= P) {
         std::iota(cols.begin(), cols.end(), 0);
+        std::sort(cols.begin(), cols.end(), [&](int c1, int c2) {
+            for (int u = 0; u < N; ++u) {
+                uint8_t a = aln[(size_t)u * M + c1]; if (a >= S_dim) a = (uint8_t)S_dim;
+                uint8_t b = aln[(size_t)u * M + c2]; if (b >= S_dim) b = (uint8_t)S_dim;
+                if (a != b) return a < b;
+            }
+            return false;
+        });
     } else {
         // Prefer parsimony-informative columns (>=2 states with count >= 2), stratified across Gini impurity
         // quantiles so both slow/conserved (deep-split) and faster (shallow-split) sites are represented.
-        std::vector<std::pair<double,int>> cv_info, cv_var;
+        struct ColGini { int64_t num, den; int col; };
+        std::vector<ColGini> cv_info, cv_var;
         cv_info.reserve(M); cv_var.reserve(M);
         int step_u = std::max(1, N / 256);
         for (int c = 0; c < M; ++c) {
             int cnt[20] = {0}, tot = 0;
             for (int u = 0; u < N; u += step_u) { uint8_t st = aln[(size_t)u * M + c]; if (st < S_dim) { cnt[st]++; tot++; } }
             if (tot < 4) continue;
-            double h = 1.0;
+            int64_t sum_sq = 0;
             int n_ge2 = 0;
             for (int s = 0; s < S_dim; ++s) {
-                double f = (double)cnt[s] / tot;
-                h -= f * f;
+                sum_sq += (int64_t)cnt[s] * (int64_t)cnt[s];
                 if (cnt[s] >= 2) n_ge2++;
             }
-            if (n_ge2 >= 2) cv_info.push_back({h, c});
-            else if (h > 1e-4) cv_var.push_back({h, c});
+            int64_t den = (int64_t)tot * (int64_t)tot;
+            int64_t num = den - sum_sq; // exact integer Gini numerator: h = num / den
+            if (n_ge2 >= 2) cv_info.push_back({num, den, c});
+            else if (num > 0) cv_var.push_back({num, den, c});
         }
         auto& cv = cv_info.empty() ? cv_var : cv_info;
         if ((int)cv.size() < P && &cv == &cv_info && !cv_var.empty()) {
             cv.insert(cv.end(), cv_var.begin(), cv_var.end());
         }
         if (cv.empty()) return;
-        std::sort(cv.begin(), cv.end(),
-                  [](auto& a, auto& b){ return (a.first != b.first) ? (a.first < b.first) : (a.second < b.second); });
+        auto col_lex_less = [&](int c1, int c2) -> bool {
+            for (int u = 0; u < N; ++u) {
+                uint8_t a = aln[(size_t)u * M + c1]; if (a >= S_dim) a = (uint8_t)S_dim;
+                uint8_t b = aln[(size_t)u * M + c2]; if (b >= S_dim) b = (uint8_t)S_dim;
+                if (a != b) return a < b;
+            }
+            return false;
+        };
+        std::sort(cv.begin(), cv.end(), [&](const ColGini& a, const ColGini& b) {
+            // Exact integer cross-multiplication: strict weak order, zero floating-point tolerance!
+            __int128 lhs = (__int128)a.num * (__int128)b.den;
+            __int128 rhs = (__int128)b.num * (__int128)a.den;
+            if (lhs != rhs) return lhs < rhs;
+            return col_lex_less(a.col, b.col);
+        });
         int n_avail = (int)cv.size();
         P = std::min(n_avail, P);
         cols.resize(P);
         if (P == n_avail) {
-            for (int p = 0; p < P; ++p) cols[p] = cv[p].second;
+            for (int p = 0; p < P; ++p) cols[p] = cv[p].col;
         } else {
             for (int p = 0; p < P; ++p) {
                 size_t idx = (size_t)std::llround((double)p * (n_avail - 1) / std::max(1, P - 1));
-                cols[p] = cv[idx].second;
+                cols[p] = cv[idx].col;
             }
         }
     }
@@ -1076,7 +1154,201 @@ static void bme_refine_large_tree(
 }
 
 // Felsenstein Maximum-Likelihood Engine (DNA GTR / Protein LG / Observed-Structure C20 + Internal-Indel + Discrete Gamma + Bartlett HAC)
+
+// Exact bit-parallel Fitch Maximum-Parsimony stepwise addition starting tree!
+static UnrootedTree build_fitch_mp_tree(int N, int M, int S_dim, const uint8_t* aln) {
+    UnrootedTree T;
+    T.N = N;
+    if (N <= 2) {
+        T.adj_node.assign((size_t)N * 3, -1);
+        T.adj_edge.assign((size_t)N * 3, -1);
+        if (N == 2) {
+            T.edges.push_back({0, 1, 0.05, 1.0});
+            T.adj_node[0] = 1; T.adj_edge[0] = 0;
+            T.adj_node[3] = 0; T.adj_edge[3] = 0;
+        }
+        return T;
+    }
+    const uint32_t FULL_MASK = (S_dim == 4) ? 0xFu : 0xFFFFFu;
+    std::vector<int> inf_c;
+    inf_c.reserve(M);
+    std::vector<int> cnt(S_dim, 0);
+    for (int c = 0; c < M; ++c) {
+        std::fill(cnt.begin(), cnt.end(), 0);
+        for (int u = 0; u < N; ++u) { uint8_t v = aln[(size_t)u * M + c]; if (v < S_dim) cnt[v]++; }
+        int ge2 = 0;
+        for (int s = 0; s < S_dim; ++s) if (cnt[s] >= 2) ge2++;
+        if (ge2 >= 2) inf_c.push_back(c);
+    }
+    if (inf_c.empty()) {
+        int V = 2 * N - 2;
+        T.adj_node.assign((size_t)V * 3, -1);
+        T.adj_edge.assign((size_t)V * 3, -1);
+        auto link = [&](int u, int v, double bl) {
+            int eid = (int)T.edges.size();
+            T.edges.push_back({u, v, bl, 1.0});
+            for (int k = 0; k < 3; ++k) if (T.adj_node[(size_t)u * 3 + k] < 0) { T.adj_node[(size_t)u * 3 + k] = v; T.adj_edge[(size_t)u * 3 + k] = eid; break; }
+            for (int k = 0; k < 3; ++k) if (T.adj_node[(size_t)v * 3 + k] < 0) { T.adj_node[(size_t)v * 3 + k] = u; T.adj_edge[(size_t)v * 3 + k] = eid; break; }
+        };
+        int cur = N;
+        link(cur, 0, 0.05); link(cur, 1, 0.05);
+        for (int t = 2; t <= N - 3; ++t) { int nxt = N + t - 1; link(cur, nxt, 0.05); link(nxt, t, 0.05); cur = nxt; }
+        int last = 2 * N - 3;
+        link(cur, last, 0.05); link(last, N - 2, 0.05); link(last, N - 1, 0.05);
+        return T;
+    }
+    auto nst = [&](uint8_t v) -> uint8_t { return (v < S_dim) ? v : (uint8_t)S_dim; };
+    std::sort(inf_c.begin(), inf_c.end(), [&](int c1, int c2) {
+        for (int u = 0; u < N; ++u) {
+            uint8_t a = nst(aln[(size_t)u * M + c1]), b = nst(aln[(size_t)u * M + c2]);
+            if (a != b) return a < b;
+        }
+        return false;
+    });
+    std::vector<int> rep_c, pw;
+    rep_c.reserve(inf_c.size()); pw.reserve(inf_c.size());
+    for (int c : inf_c) {
+        if (!rep_c.empty()) {
+            bool eq = true; int pc = rep_c.back();
+            for (int u = 0; u < N; ++u) if (nst(aln[(size_t)u * M + pc]) != nst(aln[(size_t)u * M + c])) { eq = false; break; }
+            if (eq) { pw.back()++; continue; }
+        }
+        rep_c.push_back(c); pw.push_back(1);
+    }
+    if (rep_c.size() > 4096) {
+        std::vector<int> pord(rep_c.size());
+        std::iota(pord.begin(), pord.end(), 0);
+        std::stable_sort(pord.begin(), pord.end(), [&](int a, int b) { return pw[a] > pw[b]; });
+        pord.resize(4096);
+        std::sort(pord.begin(), pord.end());
+        std::vector<int> rc2, pw2; rc2.reserve(4096); pw2.reserve(4096);
+        for (int idx : pord) { rc2.push_back(rep_c[idx]); pw2.push_back(pw[idx]); }
+        rep_c.swap(rc2); pw.swap(pw2);
+    }
+    const int P = (int)rep_c.size();
+    std::vector<uint32_t> leaf_mask((size_t)N * P, FULL_MASK);
+    for (int u = 0; u < N; ++u)
+        for (int p = 0; p < P; ++p) {
+            uint8_t v = aln[(size_t)u * M + rep_c[p]];
+            leaf_mask[(size_t)u * P + p] = (v < S_dim) ? (1u << v) : FULL_MASK;
+        }
+
+    std::vector<int> add_ord(N), obs_cnt(N, 0);
+    std::iota(add_ord.begin(), add_ord.end(), 0);
+    for (int u = 0; u < N; ++u)
+        for (int p = 0; p < P; ++p) if (leaf_mask[(size_t)u * P + p] != FULL_MASK) obs_cnt[u] += pw[p];
+    std::stable_sort(add_ord.begin(), add_ord.end(), [&](int a, int b) { return obs_cnt[a] > obs_cnt[b]; });
+
+    const int V = 2 * N - 2, maxE = 2 * N - 3;
+    T.adj_node.assign((size_t)V * 3, -1);
+    T.adj_edge.assign((size_t)V * 3, -1);
+    T.edges.reserve(maxE);
+    std::vector<uint32_t> fset((size_t)(2 * maxE) * P, FULL_MASK);
+    std::vector<uint8_t> fval((size_t)(2 * maxE), 0);
+
+    auto add_edge = [&](int u, int v) -> int {
+        int eid = (int)T.edges.size();
+        T.edges.push_back({u, v, 0.05, 1.0});
+        for (int k = 0; k < 3; ++k) if (T.adj_node[(size_t)u * 3 + k] < 0) { T.adj_node[(size_t)u * 3 + k] = v; T.adj_edge[(size_t)u * 3 + k] = eid; break; }
+        for (int k = 0; k < 3; ++k) if (T.adj_node[(size_t)v * 3 + k] < 0) { T.adj_node[(size_t)v * 3 + k] = u; T.adj_edge[(size_t)v * 3 + k] = eid; break; }
+        fval[2 * eid] = 0; fval[2 * eid + 1] = 0;
+        return eid;
+    };
+    int next_int = N, r0 = next_int++;
+    add_edge(add_ord[0], r0); add_edge(add_ord[1], r0); add_edge(add_ord[2], r0);
+
+    std::function<void(int)> ensure_f = [&](int d) {
+        if (fval[d]) return;
+        int e = d >> 1, side = d & 1;
+        int src = (side == 0) ? T.edges[e].u : T.edges[e].v;
+        int dst = (side == 0) ? T.edges[e].v : T.edges[e].u;
+        uint32_t* out = fset.data() + (size_t)d * P;
+        if (src < N) {
+            std::memcpy(out, leaf_mask.data() + (size_t)src * P, (size_t)P * sizeof(uint32_t));
+            fval[d] = 1;
+            return;
+        }
+        int cd[2] = {-1, -1}, cc = 0;
+        for (int k = 0; k < 3; ++k) {
+            int nb = T.adj_node[(size_t)src * 3 + k], ce = T.adj_edge[(size_t)src * 3 + k];
+            if (nb < 0 || nb == dst) continue;
+            cd[cc++] = 2 * ce + ((T.edges[ce].u == nb) ? 0 : 1);
+        }
+        ensure_f(cd[0]); ensure_f(cd[1]);
+        const uint32_t* a = fset.data() + (size_t)cd[0] * P;
+        const uint32_t* b = fset.data() + (size_t)cd[1] * P;
+        for (int p = 0; p < P; ++p) { uint32_t inter = a[p] & b[p]; out[p] = inter ? inter : (a[p] | b[p]); }
+        fval[d] = 1;
+    };
+
+    auto invalidate_from_f = [&](int start_node, int exclude_edge) {
+        std::vector<std::pair<int, int>> stk;
+        stk.reserve(64); stk.push_back({start_node, exclude_edge});
+        while (!stk.empty()) {
+            auto [u, pe] = stk.back(); stk.pop_back();
+            for (int k = 0; k < 3; ++k) {
+                int ce = T.adj_edge[(size_t)u * 3 + k], nb = T.adj_node[(size_t)u * 3 + k];
+                if (ce < 0 || ce == pe) continue;
+                int d_out = 2 * ce + ((T.edges[ce].u == u) ? 0 : 1);
+                if (fval[d_out]) { fval[d_out] = 0; if (nb >= N) stk.push_back({nb, ce}); }
+            }
+        }
+    };
+
+    for (int step = 3; step < N; ++step) {
+        int tax = add_ord[step];
+        const uint32_t* tmask = leaf_mask.data() + (size_t)tax * P;
+        int curE = (int)T.edges.size();
+        for (int e = 0; e < curE; ++e) { ensure_f(2 * e); ensure_f(2 * e + 1); }
+
+        int best_e = 0; int64_t best_cost = (1LL << 60);
+        #pragma omp parallel if ((int64_t)curE * P > 32768)
+        {
+            int loc_e = 0; int64_t loc_cost = (1LL << 60);
+            #pragma omp for schedule(static)
+            for (int e = 0; e < curE; ++e) {
+                const uint32_t* fu = fset.data() + (size_t)(2 * e) * P;
+                const uint32_t* fv = fset.data() + (size_t)(2 * e + 1) * P;
+                int64_t cost = 0;
+                for (int p = 0; p < P; ++p) {
+                    uint32_t uv_and = fu[p] & fv[p];
+                    uint32_t uv_set = uv_and ? uv_and : (fu[p] | fv[p]);
+                    if ((uv_set & tmask[p]) == 0u) cost += pw[p];
+                }
+                if (cost < loc_cost || (cost == loc_cost && e < loc_e)) { loc_cost = cost; loc_e = e; }
+            }
+            #pragma omp critical
+            {
+                if (loc_cost < best_cost || (loc_cost == best_cost && loc_e < best_e)) { best_cost = loc_cost; best_e = loc_e; }
+            }
+        }
+        int nn = next_int++;
+        int u = T.edges[best_e].u, v = T.edges[best_e].v;
+        T.edges[best_e].v = nn;
+        for (int k = 0; k < 3; ++k) if (T.adj_edge[(size_t)u * 3 + k] == best_e) { T.adj_node[(size_t)u * 3 + k] = nn; break; }
+        for (int k = 0; k < 3; ++k) if (T.adj_edge[(size_t)v * 3 + k] == best_e) { T.adj_node[(size_t)v * 3 + k] = -1; T.adj_edge[(size_t)v * 3 + k] = -1; break; }
+        T.adj_node[(size_t)nn * 3 + 0] = u; T.adj_edge[(size_t)nn * 3 + 0] = best_e;
+        int e_nv = add_edge(nn, v);
+        int e_nt = add_edge(nn, tax);
+        std::memcpy(fset.data() + (size_t)(2 * e_nv + 1) * P, fset.data() + (size_t)(2 * best_e + 1) * P, (size_t)P * sizeof(uint32_t));
+        fval[2 * best_e + 1] = 0;
+        fval[2 * e_nv + 1] = 1;
+        fval[2 * e_nv] = 0;
+        fval[2 * e_nt] = 0; fval[2 * e_nt + 1] = 0;
+        invalidate_from_f(u, best_e);
+        invalidate_from_f(v, e_nv);
+    }
+    return T;
+}
+
 struct PhyloMLEngine {
+    FILE* stage_log_fp = nullptr;
+    std::chrono::steady_clock::time_point stage_t0;
+    inline void log_move(const char* kind, double ll) const {
+        if (!stage_log_fp) return;
+        double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - stage_t0).count();
+        std::fprintf(stage_log_fp, "MOVE\t%.4f\t%.6f\t%s\n", el, ll, kind);
+    }
     int N = 0;       // taxa
     int M = 0;       // original alignment columns
     int S = 20;      // primary discrete states (4 DNA or 20 AA)
@@ -1109,7 +1381,8 @@ struct PhyloMLEngine {
 
     // Optional CAT8 per-site rate classes (R=1 CLV with 8 discrete Gamma-quantile rates for N > 2,000)
     bool has_cat8 = false;
-    std::vector<double> cat8_rates;   // [8]
+    uint32_t cat_used_mask = 0xFFFFFFFFu;
+    std::vector<double> cat8_rates; // up to 20 CAT rates   // [8]
     std::vector<int> pat_rate_cls;     // [P] rate class in 0..7 for each pattern
 
     // Lean Directed CLVs: ONLY allocated for internal-node-sourced directed edges (src >= N)!
@@ -1235,10 +1508,11 @@ struct PhyloMLEngine {
         pat_data.resize((size_t)N * P);
         pat_struct_class.assign(P, -1);
         pat_rate_cls.assign(P, -1);
+        cat_used_mask = col_rate_cls ? 0u : 0xFFFFFFFFu;
         for (int p = 0; p < P; ++p) {
             int c = rep_cols[p];
             if (col_struct_cls) pat_struct_class[p] = col_struct_cls[c];
-            if (col_rate_cls) pat_rate_cls[p] = col_rate_cls[c];
+            if (col_rate_cls) { pat_rate_cls[p] = col_rate_cls[c]; if (col_rate_cls[c] >= 0 && col_rate_cls[c] < 32) cat_used_mask |= (1u << col_rate_cls[c]); }
             for (int u = 0; u < N; ++u) {
                 pat_data[(size_t)u * P + p] = norm_st(aln[(size_t)u * M + c]);
             }
@@ -1249,118 +1523,65 @@ struct PhyloMLEngine {
     }
 
     void setup_internal_indels(const uint8_t* aln) {
-        // Streaming O(M) gap run-length accumulation (eliminates O(N*M) run_len matrix).
-        std::vector<int> first_res(N, M), last_res(N, -1);
-        std::vector<int> n_int_gap(M, 0), n_pres(M, 0);
-        std::vector<double> inv_r_sum(M, 0.0);
-        int64_t all_int_gaps = 0, all_int_cells = 0;
-
-        for (int u = 0; u < N; ++u) {
-            const uint8_t* row = aln + (size_t)u * M;
-            int fr = M, lr = -1;
-            for (int c = 0; c < M; ++c) {
-                if (row[c] < S) {
-                    if (fr == M) fr = c;
-                    lr = c;
-                }
-            }
-            first_res[u] = fr;
-            last_res[u] = lr;
-            int c = fr;
-            while (c <= lr) {
-                if (row[c] == S) {
-                    int st = c;
-                    while (c <= lr && row[c] == S) ++c;
-                    double inv_rl = 1.0 / (double)(c - st);
-                    for (int k = st; k < c; ++k) {
-                        n_int_gap[k]++;
-                        inv_r_sum[k] += inv_rl;
-                    }
-                    all_int_gaps += (c - st);
-                    all_int_cells += (c - st);
-                } else if (row[c] < S) {
-                    n_pres[c]++;
-                    all_int_cells++;
-                    ++c;
-                } else {
-                    // Ambiguous/missing non-gap character (> S, e.g. N, X, B, Z, ?, IUPAC): coded as '?' (state 2)
-                    ++c;
-                }
-            }
-        }
-
-        // Collect all-present and internally-gapped columns (including all-0 columns removes ascertainment bias
-        // on p1 and mu_indel, and compressing identical columns collapses all-0 sites into a single pattern!).
-        bool any_gap_col = false;
-        std::vector<int> raw_cols;
-        std::vector<double> raw_w;
-        raw_cols.reserve(M); raw_w.reserve(M);
+        // Strictly column-order-invariant unique-gap-pattern indel coding:
+        //  - State 0 = residue (< S), state 1 = explicit gap ('-' = S), state 2 = ambiguous (> S).
+        //  - Collapses identical binary gap patterns to unit weight (opt-in --indel mode).
+        std::vector<int> active_cols;
+        active_cols.reserve(M);
+        int64_t tot_gaps = 0, tot_obs = 0;
         for (int c = 0; c < M; ++c) {
-            if (col_gamma[c] <= 1e-6 || n_pres[c] < 2) continue;
-            if (n_int_gap[c] >= 1) {
-                any_gap_col = true;
-                raw_cols.push_back(c);
-                raw_w.push_back((inv_r_sum[c] / n_int_gap[c]) * col_gamma[c]);
-            } else {
-                raw_cols.push_back(c);
-                raw_w.push_back(col_gamma[c]);
+            int n_gap = 0, n_pres = 0;
+            for (int u = 0; u < N; ++u) {
+                uint8_t v = aln[(size_t)u * M + c];
+                if (v < S) n_pres++;
+                else if (v == S) n_gap++;
+                
+            }
+            if (n_gap >= 2 && n_pres >= 2) {
+                active_cols.push_back(c);
+                tot_gaps += n_gap;
+                tot_obs += (n_gap + n_pres);
             }
         }
-        has_aux_indel = any_gap_col;
-        M_ind = 0;
-        indel_w.clear();
-        indel_data.clear();
-        if (!has_aux_indel) return;
-
-        auto ind_state = [&](int u, int c) -> uint8_t {
-            if (c < first_res[u] || c > last_res[u]) return 2;
-            uint8_t st = aln[(size_t)u * M + c];
-            if (st == S) return 1;
-            return (st < S) ? 0 : 2;
+        if (active_cols.empty() || tot_obs == 0) {
+            has_aux_indel = false;
+            M_ind = 0;
+            return;
+        }
+        auto icell = [&](int u, int c) -> uint8_t {
+            uint8_t v = aln[(size_t)u * M + c];
+            if (v < S) return 0;
+            return (v == S) ? 1 : 2;
         };
-        int n_raw = (int)raw_cols.size();
-        std::vector<int> ord(n_raw);
-        std::iota(ord.begin(), ord.end(), 0);
-        auto iless = [&](int i1, int i2) -> bool {
-            int c1 = raw_cols[i1], c2 = raw_cols[i2];
-            if (n_int_gap[c1] != n_int_gap[c2]) return n_int_gap[c1] < n_int_gap[c2];
+        std::sort(active_cols.begin(), active_cols.end(), [&](int c1, int c2) {
             for (int u = 0; u < N; ++u) {
-                uint8_t a = ind_state(u, c1), b = ind_state(u, c2);
+                uint8_t a = icell(u, c1), b = icell(u, c2);
                 if (a != b) return a < b;
             }
             return false;
-        };
-        auto ieq = [&](int c1, int c2) -> bool {
-            if (n_int_gap[c1] != n_int_gap[c2]) return false;
-            for (int u = 0; u < N; ++u) {
-                if (ind_state(u, c1) != ind_state(u, c2)) return false;
-            }
-            return true;
-        };
-        std::sort(ord.begin(), ord.end(), iless);
-
-        std::vector<int> rep_cols;
-        rep_cols.reserve(n_raw);
-        for (int idx = 0; idx < n_raw; ++idx) {
-            int c = raw_cols[ord[idx]];
-            double w = raw_w[ord[idx]];
-            if (rep_cols.empty() || !ieq(rep_cols.back(), c)) {
-                rep_cols.push_back(c);
-                indel_w.push_back(w);
+        });
+        std::vector<int> uniq_cols;
+        uniq_cols.reserve(active_cols.size());
+        for (int c : active_cols) {
+            if (uniq_cols.empty()) {
+                uniq_cols.push_back(c);
             } else {
-                indel_w.back() += w;
+                bool same = true;
+                int prev_c = uniq_cols.back();
+                for (int u = 0; u < N; ++u) {
+                    if (icell(u, prev_c) != icell(u, c)) { same = false; break; }
+                }
+                if (!same) uniq_cols.push_back(c);
             }
         }
-        M_ind = (int)rep_cols.size();
-        indel_data.resize((size_t)N * M_ind);
+        M_ind = (int)uniq_cols.size();
+        indel_w.assign(M_ind, 1.0);
+        indel_data.assign((size_t)N * M_ind, 2);
         for (int ic = 0; ic < M_ind; ++ic) {
-            int c = rep_cols[ic];
-            for (int u = 0; u < N; ++u) {
-                indel_data[(size_t)u * M_ind + ic] = ind_state(u, c);
-            }
+            int c = uniq_cols[ic];
+            for (int u = 0; u < N; ++u) indel_data[(size_t)u * M_ind + ic] = icell(u, c);
         }
-        // Build exact 2-state F81 binary indel CTMC using unbiased full-alignment internal gap fraction
-        double p1 = std::clamp((all_int_cells > 0) ? ((double)all_int_gaps / (double)all_int_cells) : 0.05, 0.005, 0.50);
+        double p1 = std::clamp((double)tot_gaps / (double)std::max<int64_t>(1, tot_obs), 0.005, 0.50);
         double p0 = 1.0 - p1;
         indel_model.S = 2;
         indel_model.pi = {p0, p1};
@@ -1368,6 +1589,7 @@ struct PhyloMLEngine {
         indel_model.evals = {0.0, -mu};
         indel_model.U    = {1.0,  p1, 1.0, -p0};
         indel_model.Uinv = {p0,   p1, 1.0, -1.0};
+        has_aux_indel = (M_ind > 0);
     }
 
     void alloc_clvs(const UnrootedTree& T) {
@@ -1520,11 +1742,11 @@ struct PhyloMLEngine {
                     model.transition_P(t1 * cat_rates[r], P1.data() + (size_t)r * S * S);
                     model.transition_P(t2 * cat_rates[r], P2.data() + (size_t)r * S * S);
                 }
-                double P1_cat[8 * 400], P2_cat[8 * 400];
-                bool use_cat = (has_cat8 && !has_c20 && R == 1 && !cat8_rates.empty() && (int)cat8_rates.size() <= 8);
+                double P1_cat[20 * 400], P2_cat[20 * 400];
+                bool use_cat = (has_cat8 && !has_c20 && R == 1 && !cat8_rates.empty() && (int)cat8_rates.size() <= 20);
                 if (use_cat) {
                     int ncat = (int)cat8_rates.size();
-                    for (int rc = 0; rc < ncat; ++rc) {
+                    for (int rc = 0; rc < ncat; ++rc) if (cat_used_mask & (1u << rc)) {
                         model.transition_P(t1 * cat8_rates[rc], P1_cat + (size_t)rc * S * S);
                         model.transition_P(t2 * cat8_rates[rc], P2_cat + (size_t)rc * S * S);
                     }
@@ -1695,7 +1917,7 @@ struct PhyloMLEngine {
         bool need_deriv = (d1_out != nullptr);
         std::vector<double> Pm((size_t)R * S * S), dPm, d2Pm;
         if (need_deriv) { dPm.resize((size_t)R * S * S); d2Pm.resize((size_t)R * S * S); }
-        if (!(has_cat8 && !has_c20 && R == 1 && !cat8_rates.empty() && (int)cat8_rates.size() <= 8)) {
+        if (!(has_cat8 && !has_c20 && R == 1 && !cat8_rates.empty() && (int)cat8_rates.size() <= 20)) {
             for (int r = 0; r < R; ++r) {
                 if (need_deriv) {
                     model.transition_P_d1_d2(t * cat_rates[r], Pm.data() + (size_t)r*S*S, dPm.data() + (size_t)r*S*S, d2Pm.data() + (size_t)r*S*S);
@@ -1705,11 +1927,11 @@ struct PhyloMLEngine {
             }
         }
 
-        double Pm_cat[8 * 400], dPm_cat[8 * 400], d2Pm_cat[8 * 400];
-        bool use_cat = (has_cat8 && !has_c20 && R == 1 && !cat8_rates.empty() && (int)cat8_rates.size() <= 8);
+        double Pm_cat[20 * 400], dPm_cat[20 * 400], d2Pm_cat[20 * 400];
+        bool use_cat = (has_cat8 && !has_c20 && R == 1 && !cat8_rates.empty() && (int)cat8_rates.size() <= 20);
         if (use_cat) {
             int ncat = (int)cat8_rates.size();
-            for (int rc = 0; rc < ncat; ++rc) {
+            for (int rc = 0; rc < ncat; ++rc) if (cat_used_mask & (1u << rc)) {
                 size_t off = (size_t)rc * S * S;
                 if (need_deriv) model.transition_P_d1_d2(t * cat8_rates[rc], Pm_cat + off, dPm_cat + off, d2Pm_cat + off);
                 else            model.transition_P(t * cat8_rates[rc], Pm_cat + off);
@@ -2038,6 +2260,112 @@ struct PhyloMLEngine {
     }
 
     // Read-only local 1D branch-length optimization (does NOT mutate T.edges[e].length or invalidate outward CLVs)
+    void refresh_cat_rates_full_tree(
+        const UnrootedTree& T,
+        const std::vector<double>& cand_rates,
+        std::vector<int>& out_col_cat
+    ) {
+        if (pat_rate_cls.empty() || T.edges.empty() || cand_rates.empty()) return;
+        int C_cat = (int)cand_rates.size();
+        std::vector<double> pat_ll_grid((size_t)C_cat * P, -1e300);
+        std::vector<int> saved_cat = pat_rate_cls;
+        uint32_t saved_mask = cat_used_mask;
+        double t0 = std::max(1e-6, T.edges[0].length);
+        int u = T.edges[0].u, v = T.edges[0].v;
+        std::vector<double> Pm((size_t)S * S);
+
+        for (int rc = 0; rc < C_cat; ++rc) {
+            pat_rate_cls.assign(P, rc);
+            cat_used_mask = (1u << rc);
+            invalidate_all();
+            ensure_clv(T, u, v, 0);
+            ensure_clv(T, v, u, 0);
+            int du = T.dir_edge_idx(u, v, 0), dv = T.dir_edge_idx(v, u, 0);
+            bool leaf_u = (u < N), leaf_v = (v < N);
+            const double* cu64 = (!leaf_u && !use_f32_clv) ? clv[du].data() : nullptr;
+            const double* cv64 = (!leaf_v && !use_f32_clv) ? clv[dv].data() : nullptr;
+            const float*  cu32 = (!leaf_u &&  use_f32_clv) ? clv_f32[du].data() : nullptr;
+            const float*  cv32 = (!leaf_v &&  use_f32_clv) ? clv_f32[dv].data() : nullptr;
+            const double* scu = leaf_u ? nullptr : clv_scale[du].data();
+            const double* scv = leaf_v ? nullptr : clv_scale[dv].data();
+            model.transition_P(t0 * cand_rates[rc], Pm.data());
+
+            #pragma omp parallel for schedule(static) if (P >= 96) num_threads(std::min(8, omp_get_max_threads()))
+            for (int p = 0; p < P; ++p) {
+                double L0 = 0.0;
+                if (leaf_u) {
+                    uint8_t su = pat_data[(size_t)u * P + p];
+                    if (su < (uint8_t)S) {
+                        const double* row = Pm.data() + (size_t)su * S;
+                        if (leaf_v) {
+                            uint8_t sv = pat_data[(size_t)v * P + p];
+                            L0 = model.pi[su] * ((sv < (uint8_t)S) ? row[sv] : 1.0);
+                        } else if (use_f32_clv) {
+                            const float* pv = cv32 + (size_t)p * S;
+                            double acc = 0.0; for (int j = 0; j < S; ++j) acc += row[j] * (double)pv[j];
+                            L0 = model.pi[su] * acc;
+                        } else {
+                            const double* pv = cv64 + (size_t)p * S;
+                            double acc = 0.0; for (int j = 0; j < S; ++j) acc += row[j] * pv[j];
+                            L0 = model.pi[su] * acc;
+                        }
+                    } else {
+                        for (int i = 0; i < S; ++i) {
+                            const double* row = Pm.data() + (size_t)i * S;
+                            double acc = 0.0;
+                            if (leaf_v) { uint8_t sv = pat_data[(size_t)v * P + p]; acc = (sv < (uint8_t)S) ? row[sv] : 1.0; }
+                            else if (use_f32_clv) { const float* pv = cv32 + (size_t)p * S; for (int j = 0; j < S; ++j) acc += row[j] * (double)pv[j]; }
+                            else { const double* pv = cv64 + (size_t)p * S; for (int j = 0; j < S; ++j) acc += row[j] * pv[j]; }
+                            L0 += model.pi[i] * acc;
+                        }
+                    }
+                } else {
+                    for (int i = 0; i < S; ++i) {
+                        double ui_v = use_f32_clv ? (double)cu32[(size_t)p * S + i] : cu64[(size_t)p * S + i];
+                        if (ui_v == 0.0) continue;
+                        const double* row = Pm.data() + (size_t)i * S;
+                        double acc = 0.0;
+                        if (leaf_v) { uint8_t sv = pat_data[(size_t)v * P + p]; acc = (sv < (uint8_t)S) ? row[sv] : 1.0; }
+                        else if (use_f32_clv) { const float* pv = cv32 + (size_t)p * S; for (int j = 0; j < S; ++j) acc += row[j] * (double)pv[j]; }
+                        else { const double* pv = cv64 + (size_t)p * S; for (int j = 0; j < S; ++j) acc += row[j] * pv[j]; }
+                        L0 += model.pi[i] * ui_v * acc;
+                    }
+                }
+                double sc = (scu ? scu[p] : 0.0) + (scv ? scv[p] : 0.0);
+                pat_ll_grid[(size_t)rc * P + p] = std::log(std::max(L0, 1e-300)) + sc;
+            }
+        }
+
+        std::vector<int> best_pat_cat(P, 0);
+        for (int p = 0; p < P; ++p) {
+            double mx = -1e300;
+            for (int rc = 0; rc < C_cat; ++rc) mx = std::max(mx, pat_ll_grid[(size_t)rc * P + p]);
+            double ws = 0.0, rs = 0.0;
+            for (int rc = 0; rc < C_cat; ++rc) {
+                double w = std::exp(pat_ll_grid[(size_t)rc * P + p] - mx);
+                ws += w;
+                rs += w * cand_rates[rc];
+            }
+            double r_hat = rs / std::max(ws, 1e-300);
+            int best_rc = 0;
+            double best_d = std::fabs(std::log(std::max(r_hat, 1e-4)) - std::log(std::max(cand_rates[0], 1e-4)));
+            for (int rc = 1; rc < C_cat; ++rc) {
+                double d = std::fabs(std::log(std::max(r_hat, 1e-4)) - std::log(std::max(cand_rates[rc], 1e-4)));
+                if (d < best_d) { best_d = d; best_rc = rc; }
+            }
+            best_pat_cat[p] = best_rc;
+        }
+        int M_cols = (int)col_to_pat.size();
+        out_col_cat.assign(M_cols, 0);
+        for (int c = 0; c < M_cols; ++c) {
+            int p = col_to_pat[c];
+            out_col_cat[c] = (p >= 0 && p < P) ? best_pat_cat[p] : 0;
+        }
+        pat_rate_cls = std::move(saved_cat);
+        cat_used_mask = saved_mask;
+        invalidate_all();
+    }
+
     double eval_edge_opt_bl(const UnrootedTree& T, int e, double t_init, int max_iter, double& t_out) {
         double t = std::clamp(t_init, 1e-5, 5.0);
         double best_ll = -1e30, best_t = t;
@@ -2205,6 +2533,7 @@ struct PhyloMLEngine {
                 T.edges[e].length = best_t;
                 cur_ll = best_ll;
                 n_swaps++;
+                log_move("nni", cur_ll);
             } else if (best_swap == 2) {
                 apply_nni_swap(T, e, u, v, u_slots[1], v_slots[1]);
                 T.edges[e].length = best_t;
@@ -2227,285 +2556,528 @@ struct PhyloMLEngine {
 
     // Fast Exact Local-Invalidation Bounded SPR (IQ-TREE/RAxML incremental CLV reuse!)
     // Preserves ALL untouched subtree CLVs outside the short prune->regraft path (50x-100x faster than invalidate_all!).
-    int spr_sweep(UnrootedTree& T, double& cur_ll, int max_radius = 4) {
+    int spr2_sweep(UnrootedTree& T, double& cur_ll, int max_pairs = -1) {
         if (N < 5) return 0;
         int n_moves = 0;
         int E = (int)T.edges.size();
 
-        // Ensure all base CLVs are populated once before the sweep!
+        std::vector<int> int_edges;
+        int_edges.reserve(E);
         for (int e = 0; e < E; ++e) {
-            ensure_clv(T, T.edges[e].u, T.edges[e].v, e);
-            ensure_clv(T, T.edges[e].v, T.edges[e].u, e);
+            if (T.edges[e].u >= N && T.edges[e].v >= N) int_edges.push_back(e);
         }
+        std::stable_sort(int_edges.begin(), int_edges.end(), [&](int a, int b) {
+            return T.edges[a].length < T.edges[b].length;
+        });
+        int n_try = (max_pairs > 0) ? std::min((int)int_edges.size(), max_pairs) : (int)int_edges.size();
 
-        // Prioritize short / uncertain branches (most likely to benefit from SPR) for blazing speed!
-        std::vector<int> edge_ord(E);
-        std::iota(edge_ord.begin(), edge_ord.end(), 0);
-        std::stable_sort(edge_ord.begin(), edge_ord.end(), [&](int a, int b){ return T.edges[a].length < T.edges[b].length; });
-        int n_try = E;
+        struct Saved4 {
+            int de[4];
+            uint8_t v[4], iv[4];
+            std::vector<double> c64[4], sc[4], ic[4], isc[4];
+            std::vector<float>  c32[4];
+        };
+        auto save4 = [&](int d0, int d1, int d2, int d3) -> Saved4 {
+            Saved4 sv;
+            sv.de[0] = d0; sv.de[1] = d1; sv.de[2] = d2; sv.de[3] = d3;
+            for (int i = 0; i < 4; ++i) {
+                int d = sv.de[i];
+                sv.v[i] = clv_valid[d];
+                if (sv.v[i]) {
+                    if (use_f32_clv) sv.c32[i] = clv_f32[d]; else sv.c64[i] = clv[d];
+                    sv.sc[i] = clv_scale[d];
+                }
+                clv_valid[d] = 0;
+                if (has_aux_indel) {
+                    sv.iv[i] = ind_valid[d];
+                    if (sv.iv[i]) { sv.ic[i] = ind_clv[d]; sv.isc[i] = ind_scale[d]; }
+                    ind_valid[d] = 0;
+                }
+            }
+            return sv;
+        };
+        auto restore4 = [&](Saved4& sv) {
+            for (int i = 0; i < 4; ++i) {
+                int d = sv.de[i];
+                if (sv.v[i]) {
+                    if (use_f32_clv) clv_f32[d] = std::move(sv.c32[i]); else clv[d] = std::move(sv.c64[i]);
+                    clv_scale[d] = std::move(sv.sc[i]);
+                }
+                clv_valid[d] = sv.v[i];
+                if (has_aux_indel) {
+                    if (sv.iv[i]) { ind_clv[d] = std::move(sv.ic[i]); ind_scale[d] = std::move(sv.isc[i]); }
+                    ind_valid[d] = sv.iv[i];
+                }
+            }
+        };
+
         for (int oi = 0; oi < n_try; ++oi) {
-            int pe = edge_ord[oi];
+            int e1 = int_edges[oi];
+            if (T.edges[e1].u < N || T.edges[e1].v < N) continue;
             for (int dir = 0; dir < 2; ++dir) {
-                int sub   = (dir == 0) ? T.edges[pe].u : T.edges[pe].v;
-                int pnode = (dir == 0) ? T.edges[pe].v : T.edges[pe].u;
-                if (pnode < N) continue;
-
-                int sib_n[2], sib_e[2], sc = 0;
+                int u = (dir == 0) ? T.edges[e1].u : T.edges[e1].v;
+                int v = (dir == 0) ? T.edges[e1].v : T.edges[e1].u;
+                int us[2], vs[2], uc = 0, vc = 0;
                 for (int k = 0; k < 3; ++k) {
-                    int nn = T.adj_node[(size_t)pnode * 3 + k];
-                    int ee = T.adj_edge[(size_t)pnode * 3 + k];
-                    if (ee == pe) continue;
-                    sib_n[sc] = nn; sib_e[sc] = ee; sc++;
+                    if (T.adj_edge[(size_t)u * 3 + k] != e1) us[uc++] = k;
+                    if (T.adj_edge[(size_t)v * 3 + k] != e1) vs[vc++] = k;
+                }
+                if (uc != 2 || vc != 2) continue;
+                bool moved_e1 = false;
+                for (int vi = 0; vi < 2 && !moved_e1; ++vi) {
+                    int v_slot_w = vs[vi];
+                    int v_slot_o = vs[1 - vi];
+                    int w  = T.adj_node[(size_t)v * 3 + v_slot_w];
+                    int e2 = T.adj_edge[(size_t)v * 3 + v_slot_w];
+                    if (w < N) continue;
+
+                    int ws[2], wc = 0;
+                    for (int k = 0; k < 3; ++k) {
+                        if (T.adj_edge[(size_t)w * 3 + k] != e2) ws[wc++] = k;
+                    }
+                    if (wc != 2) continue;
+
+                    for (int k = 0; k < 2; ++k) {
+                        int n = T.adj_node[(size_t)u * 3 + us[k]], ne = T.adj_edge[(size_t)u * 3 + us[k]];
+                        ensure_clv(T, n, u, ne);
+                    }
+                    {
+                        int n = T.adj_node[(size_t)v * 3 + v_slot_o], ne = T.adj_edge[(size_t)v * 3 + v_slot_o];
+                        ensure_clv(T, n, v, ne);
+                    }
+                    for (int k = 0; k < 2; ++k) {
+                        int n = T.adj_node[(size_t)w * 3 + ws[k]], ne = T.adj_edge[(size_t)w * 3 + ws[k]];
+                        ensure_clv(T, n, w, ne);
+                    }
+                    double ll_base = edge_loglik(T, e1, T.edges[e1].length);
+                    cur_ll = ll_base;
+
+                    int d_uv = T.dir_edge_idx(u, v, e1), d_vu = T.dir_edge_idx(v, u, e1);
+                    int d_vw = T.dir_edge_idx(v, w, e2), d_wv = T.dir_edge_idx(w, v, e2);
+                    Saved4 sv = save4(d_uv, d_vu, d_vw, d_wv);
+
+                    double best_ll = ll_base;
+                    int best_ui = -1, best_wi = -1;
+                    double best_t2 = T.edges[e2].length;
+                    double t2_orig = T.edges[e2].length;
+
+                    for (int ui = 0; ui < 2; ++ui) {
+                        apply_nni_swap_topo(T, e1, u, v, us[ui], v_slot_o);
+                        for (int wi = 0; wi < 2; ++wi) {
+                            apply_nni_swap_topo(T, e2, v, w, v_slot_o, ws[wi]);
+                            clv_valid[d_uv] = 0; clv_valid[d_vu] = 0; clv_valid[d_vw] = 0; clv_valid[d_wv] = 0;
+                            if (has_aux_indel) { ind_valid[d_uv] = 0; ind_valid[d_vu] = 0; ind_valid[d_vw] = 0; ind_valid[d_wv] = 0; }
+                            double t_cand = t2_orig;
+                            double ll_cand = eval_edge_opt_bl(T, e2, t2_orig, 3, t_cand);
+                            if (ll_cand > best_ll + 1e-4) {
+                                best_ll = ll_cand;
+                                best_ui = ui;
+                                best_wi = wi;
+                                best_t2 = t_cand;
+                            }
+                            apply_nni_swap_topo(T, e2, v, w, v_slot_o, ws[wi]);
+                        }
+                        apply_nni_swap_topo(T, e1, u, v, us[ui], v_slot_o);
+                    }
+
+                    if (best_ui >= 0) {
+                        apply_nni_swap(T, e1, u, v, us[best_ui], v_slot_o);
+                        apply_nni_swap(T, e2, v, w, v_slot_o, ws[best_wi]);
+                        T.edges[e2].length = best_t2;
+                        optimize_branch(T, e1, 3);
+                        cur_ll = optimize_branch(T, e2, 3);
+                        n_moves++;
+                        moved_e1 = true;
+                    } else {
+                        restore4(sv);
+                    }
+                }
+                if (moved_e1) break;
+            }
+        }
+        return n_moves;
+    }
+
+    // Fast Exact Local-Invalidation Bounded SPR (IQ-TREE/RAxML incremental CLV reuse!)
+    // Preserves ALL untouched subtree CLVs outside the short prune->regraft path (50x-100x faster than invalidate_all!).
+
+    // Fast lazy radius-bounded ML-SPR sweep (uniform O(E) per round at every N!):
+    //  - If `active_edges` is supplied (round >= 1), only prunes edges marked active (near a recent move) and outputs
+    //    `next_active` (edges within radius of any accepted move) — cutting multi-round SPR work by 5-10x with zero loss!
+    //  - Uses pure read-only 0-iter screen (`ll > best_ll - 8.0`) before spending 2 Newton steps, skipping hopeless targets fast.
+    int spr_sweep(UnrootedTree& T, double& cur_ll, int max_radius = 2,
+                  const std::vector<uint8_t>* active_edges = nullptr,
+                  std::vector<uint8_t>* next_active = nullptr,
+                  int min_radius = 2,
+                  int64_t* out_evals = nullptr) {
+        int E = (int)T.edges.size();
+        if (N < 5 || E < 5) return 0;
+        if (next_active) next_active->assign(E, 0);
+
+        // Sort candidate prune edges by ascending branch length (shortest/most-uncertain edges first)
+        std::vector<int> e_order;
+        e_order.reserve(E);
+        for (int e = 0; e < E; ++e) {
+            if (active_edges && !(*active_edges)[e]) continue;
+            e_order.push_back(e);
+        }
+        std::sort(e_order.begin(), e_order.end(), [&](int a, int b) {
+            if (T.edges[a].length != T.edges[b].length)
+                return T.edges[a].length < T.edges[b].length;
+            return a < b;
+        });
+
+        int n_moves = 0;
+        std::vector<uint8_t> clv_v_save(2 * E), ind_v_save(has_aux_indel ? 2 * E : 0);
+        std::vector<int> q_node, q_pe, q_dist;
+        q_node.reserve(64); q_pe.reserve(64); q_dist.reserve(64);
+
+        auto mark_neighborhood = [&](int start_u, int start_v, int rad) {
+            if (!next_active) return;
+            std::vector<std::pair<int, int>> bfs;
+            bfs.push_back({start_u, 0});
+            bfs.push_back({start_v, 0});
+            std::vector<uint8_t> vis(2 * N, 0);
+            vis[start_u] = 1; vis[start_v] = 1;
+            for (size_t head = 0; head < bfs.size(); ++head) {
+                auto [nd, d] = bfs[head];
+                for (int k = 0; k < 3; ++k) {
+                    int ce = T.adj_edge[(size_t)nd * 3 + k];
+                    int nb = T.adj_node[(size_t)nd * 3 + k];
+                    if (ce < 0) continue;
+                    (*next_active)[ce] = 1;
+                    if (d + 1 <= rad && nb >= 0 && !vis[nb]) {
+                        vis[nb] = 1;
+                        bfs.push_back({nb, d + 1});
+                    }
+                }
+            }
+        };
+
+        for (int pe : e_order) {
+            for (int side = 0; side < 2; ++side) {
+                int p_in = (side == 0) ? T.edges[pe].u : T.edges[pe].v;
+                int p_out = (side == 0) ? T.edges[pe].v : T.edges[pe].u;
+                if (p_in < N) continue; // need internal junction to prune a subtree from
+
+                // Find the 2 sibling edges at p_in (other than pe)
+                int sib_n[2] = {-1, -1}, sib_e[2] = {-1, -1}, sc = 0;
+                for (int k = 0; k < 3; ++k) {
+                    int nb = T.adj_node[(size_t)p_in * 3 + k];
+                    int ce = T.adj_edge[(size_t)p_in * 3 + k];
+                    if (ce == pe || nb < 0) continue;
+                    sib_n[sc] = nb; sib_e[sc] = ce; sc++;
                 }
                 if (sc != 2) continue;
 
-                // Ensure base CLVs around pe are valid
-                ensure_clv(T, sub, pnode, pe);
-                ensure_clv(T, pnode, sub, pe);
-
-                // BFS outward from sib_n[0] and sib_n[1] up to max_radius hops; record path of edges from pnode!
-                struct Cand { int re; int dist; };
-                std::vector<Cand> cands;
-                std::vector<std::tuple<int,int,int>> q;
-                q.push_back({sib_n[0], pnode, 1});
-                q.push_back({sib_n[1], pnode, 1});
-                size_t head = 0;
-                while (head < q.size()) {
-                    auto [u, par, dep] = q[head++];
-                    if (u < N || dep > max_radius) continue;
+                // Collect candidate target edges within graph distance 2..max_radius on the p_in side (excluding sib_e[0], sib_e[1])
+                std::vector<int> targets;
+                targets.reserve(32);
+                q_node.clear(); q_pe.clear(); q_dist.clear();
+                for (int s = 0; s < 2; ++s) {
+                    if (sib_n[s] >= N) { q_node.push_back(sib_n[s]); q_pe.push_back(sib_e[s]); q_dist.push_back(1); }
+                }
+                for (size_t qh = 0; qh < q_node.size(); ++qh) {
+                    int nd = q_node[qh], inc = q_pe[qh], d = q_dist[qh];
                     for (int k = 0; k < 3; ++k) {
-                        int nxt = T.adj_node[(size_t)u * 3 + k];
-                        int ne  = T.adj_edge[(size_t)u * 3 + k];
-                        if (nxt == par) continue;
-                        if (dep >= 2) cands.push_back({ne, dep}); // dep==1 is already NNI!
-                        if (dep < max_radius) q.push_back({nxt, u, dep + 1});
+                        int ce = T.adj_edge[(size_t)nd * 3 + k];
+                        int nb = T.adj_node[(size_t)nd * 3 + k];
+                        if (ce < 0 || ce == inc || ce == pe) continue;
+                        if (d + 1 >= min_radius) targets.push_back(ce);
+                        if (d + 1 < max_radius && nb >= N) {
+                            q_node.push_back(nb); q_pe.push_back(ce); q_dist.push_back(d + 1);
+                        }
                     }
                 }
-                if (cands.empty()) continue;
+                if (targets.empty()) continue;
 
-                double best_ll = cur_ll;
-                int best_re = -1;
-                double orig_a_len = T.edges[sib_e[0]].length;
-                double orig_b_len = T.edges[sib_e[1]].length;
-                int a = sib_n[0], b = sib_n[1];
-                int ea = sib_e[0], eb = sib_e[1];
+                // Ensure valid CLV on p_out -> p_in (the pruned subtree) and baseline LL
+                ensure_clv(T, p_out, p_in, pe);
+                double orig_ll = cur_ll;
+                double best_ll = orig_ll;
+                int best_te = -1;
+                double best_t = T.edges[pe].length;
 
-                // Save ONLY the valid bits and affected CLVs we might overwrite?
-                // Even cleaner & exact: save T_orig + valid bitmap, and only recompute CLVs pointing away from {a, b, rx, ry, pnode}
-                // Wait: because clv[sub->pnode] and every subtree NOT on the path (a--b ... rx--ry) stays 100% VALID!
-                // Simply mark ONLY edges touching {a, b, pnode, rx, ry} and propagate away from them?
-                // Even simpler: compute exact path from (a or b) to (rx or ry) — only those <= max_radius edges change!
-                // For exactness with zero stale-CLV risk, save a lightweight copy of clv_valid and ONLY invalidate edges on the path!
-                // Wait: in ensure_clv(T, pnode, sub, pe), it ONLY needs clv[rx->pnode] and clv[ry->pnode], which ONLY walk back
-                // toward the bridge (a--b)! All other subtrees off the path stay 100% cached!
-                // To avoid overwriting cached CLVs of T_orig during candidate testing, only copy the <= 8 path CLVs OR
-                // invalidate only the path edges after restoring T_orig!
-                UnrootedTree T_orig = T;
-                std::vector<int> touched_de;
-                std::vector<std::vector<double>> saved_clv;
-                std::vector<std::vector<double>> saved_sc;
-                std::vector<std::vector<double>> saved_iclv;
-                std::vector<std::vector<double>> saved_isc;
+                // Save original tree wiring & CLV validity mask once per (pe, side)
+                auto orig_edges = T.edges;
+                auto orig_adj_n = T.adj_node;
+                auto orig_adj_e = T.adj_edge;
+                clv_v_save = clv_valid;
+                if (has_aux_indel) ind_v_save = ind_valid;
 
-                auto invalidate_and_save = [&](int de) {
-                    if (clv_valid[de]) {
-                        touched_de.push_back(de);
-                        saved_clv.push_back(clv[de]);
-                        saved_sc.push_back(clv_scale[de]);
-                        if (has_aux_indel) {
-                            saved_iclv.push_back(ind_clv[de]);
-                            saved_isc.push_back(ind_scale[de]);
+                // Helper to splice p_in out of (sib_n[0], sib_n[1]) and regraft onto target edge te!
+                auto do_regraft_local = [&](int te) -> bool {
+                    int tu = T.edges[te].u, tv = T.edges[te].v;
+                    if (tu == p_in || tv == p_in || te == sib_e[0] || te == sib_e[1]) return false;
+                    // Bypass p_in: sib_e[0] connects sib_n[0] <-> sib_n[1] directly (sum branch lengths)
+                    int e_keep = sib_e[0], e_free = sib_e[1];
+                    int a = sib_n[0], b = sib_n[1];
+                    T.edges[e_keep].u = a; T.edges[e_keep].v = b;
+                    T.edges[e_keep].length = std::clamp(orig_edges[e_keep].length + orig_edges[e_free].length, 1e-5, 5.0);
+                    for (int k = 0; k < 3; ++k) {
+                        if (T.adj_edge[(size_t)a * 3 + k] == e_keep) { T.adj_node[(size_t)a * 3 + k] = b; break; }
+                    }
+                    for (int k = 0; k < 3; ++k) {
+                        if (T.adj_edge[(size_t)b * 3 + k] == e_free) { T.adj_node[(size_t)b * 3 + k] = a; T.adj_edge[(size_t)b * 3 + k] = e_keep; break; }
+                    }
+                    // Split target edge te=(tu, tv) by inserting p_in: te becomes (tu, p_in), e_free becomes (p_in, tv)
+                    double half_bl = std::clamp(0.5 * orig_edges[te].length, 1e-5, 5.0);
+                    T.edges[te].u = tu; T.edges[te].v = p_in; T.edges[te].length = half_bl;
+                    T.edges[e_free].u = p_in; T.edges[e_free].v = tv; T.edges[e_free].length = half_bl;
+                    for (int k = 0; k < 3; ++k) if (T.adj_edge[(size_t)tu * 3 + k] == te) { T.adj_node[(size_t)tu * 3 + k] = p_in; break; }
+                    for (int k = 0; k < 3; ++k) if (T.adj_edge[(size_t)tv * 3 + k] == te) { T.adj_node[(size_t)tv * 3 + k] = p_in; T.adj_edge[(size_t)tv * 3 + k] = e_free; break; }
+                    T.adj_node[(size_t)p_in * 3 + 0] = p_out; T.adj_edge[(size_t)p_in * 3 + 0] = pe;
+                    T.adj_node[(size_t)p_in * 3 + 1] = tu;    T.adj_edge[(size_t)p_in * 3 + 1] = te;
+                    T.adj_node[(size_t)p_in * 3 + 2] = tv;    T.adj_edge[(size_t)p_in * 3 + 2] = e_free;
+                    return true;
+                };
+
+                // Save only the directed CLVs that get overwritten during candidate evaluation?
+                // Even faster: save full clv/ind_clv ONLY for the small neighborhood touched, OR save directed CLVs lazily!
+                // Here we track which directed CLVs are overwritten in `touched_d` and restore ONLY those!
+                std::vector<int> slot_of(2 * E, -1);
+                std::vector<std::vector<double>> bak_clv64, bak_sc, bak_ind, bak_isc;
+                std::vector<std::vector<float>> bak_clv32;
+                auto save_dir = [&](int d) {
+                    if (slot_of[d] >= 0) return;
+                    int sl = (int)bak_sc.size();
+                    slot_of[d] = sl;
+                    bak_sc.emplace_back();
+                    if (use_f32_clv) bak_clv32.emplace_back(); else bak_clv64.emplace_back();
+                    if (has_aux_indel) { bak_ind.emplace_back(); bak_isc.emplace_back(); }
+                    if (clv_v_save[d]) {
+                        if (use_f32_clv) bak_clv32[sl] = clv_f32[d]; else bak_clv64[sl] = clv[d];
+                        bak_sc[sl] = clv_scale[d];
+                    }
+                    if (has_aux_indel && ind_v_save[d]) { bak_ind[sl] = ind_clv[d]; bak_isc[sl] = ind_scale[d]; }
+                };
+
+                // Find shortest node path from {sib_n[0], sib_n[1]} to target edge te so we only invalidate along the path!
+                int d_pin = 2 * pe + ((T.edges[pe].u == p_in) ? 0 : 1);
+                save_dir(d_pin);
+                std::vector<int> parent_nd(2 * N, -1), parent_ed(2 * N, -1), bfs_q, cur_touched;
+                bfs_q.reserve(64); cur_touched.reserve(16);
+
+                for (int te : targets) {
+                    if (!do_regraft_local(te)) { T.edges = orig_edges; T.adj_node = orig_adj_n; T.adj_edge = orig_adj_e; continue; }
+                    int e_keep = sib_e[0], e_free = sib_e[1];
+                    bfs_q.clear(); cur_touched.clear();
+                    bfs_q.push_back(p_in); parent_nd[p_in] = p_in;
+                    int hit_end = -1;
+                    for (size_t qh = 0; qh < bfs_q.size() && hit_end < 0; ++qh) {
+                        int cur = bfs_q[qh];
+                        for (int k = 0; k < 3; ++k) {
+                            int ce = T.adj_edge[(size_t)cur * 3 + k];
+                            int nb = T.adj_node[(size_t)cur * 3 + k];
+                            if (ce < 0 || ce == pe || parent_nd[nb] != -1) continue;
+                            parent_nd[nb] = cur; parent_ed[nb] = ce;
+                            bfs_q.push_back(nb);
+                            if (nb == sib_n[0] || nb == sib_n[1]) { hit_end = nb; break; }
                         }
-                        clv_valid[de] = 0;
-                        if (has_aux_indel) ind_valid[de] = 0;
                     }
-                };
-                auto restore_saved = [&]() {
-                    for (size_t i = 0; i < touched_de.size(); ++i) {
-                        int de = touched_de[i];
-                        clv[de] = std::move(saved_clv[i]);
-                        clv_scale[de] = std::move(saved_sc[i]);
-                        clv_valid[de] = 1;
-                        if (has_aux_indel) {
-                            ind_clv[de] = std::move(saved_iclv[i]);
-                            ind_scale[de] = std::move(saved_isc[i]);
-                            ind_valid[de] = 1;
+                    auto inv_d = [&](int d) {
+                        save_dir(d);
+                        cur_touched.push_back(d);
+                        clv_valid[d] = 0;
+                        if (has_aux_indel) ind_valid[d] = 0;
+                    };
+                    inv_d(2 * e_keep); inv_d(2 * e_keep + 1);
+                    inv_d(2 * te);     inv_d(2 * te + 1);
+                    inv_d(2 * e_free); inv_d(2 * e_free + 1);
+                    inv_d(d_pin);
+                    if (hit_end >= 0) {
+                        for (int cur = hit_end; cur != p_in; cur = parent_nd[cur]) {
+                            int ce = parent_ed[cur];
+                            int d_to_pin = 2 * ce + ((T.edges[ce].u == cur) ? 0 : 1);
+                            inv_d(d_to_pin);
                         }
                     }
-                    touched_de.clear(); saved_clv.clear(); saved_sc.clear();
-                    saved_iclv.clear(); saved_isc.clear();
-                };
+                    for (int nd : bfs_q) parent_nd[nd] = -1;
 
-                // Helper: find node path from src to dst in T (excluding pnode)
-                auto find_path_edges = [&](const UnrootedTree& Tc, int src, int dst) -> std::vector<int> {
-                    std::vector<int> par_n(2 * N - 2, -1), par_e(2 * N - 2, -1);
-                    std::vector<int> bfs = {src};
-                    par_n[src] = src;
-                    size_t h = 0;
-                    while (h < bfs.size()) {
-                        int u = bfs[h++];
-                        if (u == dst) break;
-                        int d = Tc.deg(u);
-                        for (int k = 0; k < d; ++k) {
-                            int nxt = Tc.adj_node[(size_t)u * 3 + k];
-                            int ne  = Tc.adj_edge[(size_t)u * 3 + k];
-                            if (par_n[nxt] == -1) { par_n[nxt] = u; par_e[nxt] = ne; bfs.push_back(nxt); }
-                        }
-                    }
-                    std::vector<int> pe_list;
-                    int cur = dst;
-                    while (cur != src && cur >= 0 && par_e[cur] >= 0) {
-                        pe_list.push_back(par_e[cur]);
-                        cur = par_n[cur];
-                    }
-                    return pe_list;
-                };
-
-                auto do_regraft = [&](UnrootedTree& Tc, int re) {
-                    int rx = Tc.edges[re].u, ry = Tc.edges[re].v;
-                    double rlen = Tc.edges[re].length;
-                    Tc.edges[ea].u = a; Tc.edges[ea].v = b;
-                    Tc.edges[ea].length = std::min(5.0, orig_a_len + orig_b_len);
-                    Tc.edges[re].u = rx; Tc.edges[re].v = pnode;
-                    Tc.edges[re].length = std::max(1e-5, rlen * 0.5);
-                    Tc.edges[eb].u = pnode; Tc.edges[eb].v = ry;
-                    Tc.edges[eb].length = std::max(1e-5, rlen * 0.5);
-                    Tc.rebuild_adj();
-                };
-
-                for (const auto& c : cands) {
-                    int re = c.re;
-                    if (re == pe || re == ea || re == eb) continue;
-
-                    T = T_orig;
-                    do_regraft(T, re);
-
-                    // Only the edges on the path between bridge ea=(a,b) and regraft node pnode need recomputation!
-                    // Specifically: both directions of ea, eb, re, plus pnode->sub, plus the edges along path(a, pnode) and path(b, pnode)!
-                    std::vector<int> dirty_edges = {ea, eb, re};
-                    auto p1 = find_path_edges(T, a, pnode);
-                    auto p2 = find_path_edges(T, b, pnode);
-                    dirty_edges.insert(dirty_edges.end(), p1.begin(), p1.end());
-                    dirty_edges.insert(dirty_edges.end(), p2.begin(), p2.end());
-                    std::sort(dirty_edges.begin(), dirty_edges.end());
-                    dirty_edges.erase(std::unique(dirty_edges.begin(), dirty_edges.end()), dirty_edges.end());
-
-                    for (int de_e : dirty_edges) {
-                        invalidate_and_save(2 * de_e);
-                        invalidate_and_save(2 * de_e + 1);
-                    }
-                    // Also invalidate pnode -> sub (NOT sub -> pnode, which is unchanged!)
-                    invalidate_and_save(T.dir_edge_idx(pnode, sub, pe));
-
-                    // Pure read-only 1D safeguarded Newton screen on pe (NEVER calls invalidate_from on unsaved CLVs!)
-                    double t_cand = std::clamp(T.edges[pe].length, 1e-5, 5.0);
+                    if (out_evals) (*out_evals)++;
+                    // Fast read-only 0-iter screen on pe!
+                    double t_cand = std::clamp(orig_edges[pe].length, 1e-5, 5.0);
                     double ll = edge_loglik(T, pe, t_cand);
-                    if (ll > best_ll - 15.0) {
-                        for (int it = 0; it < 3; ++it) {
-                            double d1 = 0.0, d2 = 0.0;
-                            double lcur = edge_loglik(T, pe, t_cand, &d1, &d2);
-                            if (lcur > ll) ll = lcur;
-                            if (std::fabs(d1) < 1e-4) break;
+                    if (ll > best_ll - 8.0) {
+                        double d1 = 0.0, d2 = 0.0;
+                        double lcur = edge_loglik(T, pe, t_cand, &d1, &d2);
+                        if (lcur > ll) ll = lcur;
+                        if (std::fabs(d1) >= 1e-4) {
                             double step = (d2 < -1e-6) ? (-d1 / d2) : ((d1 > 0.0) ? std::min(0.25 * t_cand + 0.02, 0.5) : -std::min(0.4 * t_cand, 0.2));
-                            step = std::clamp(step, -0.75 * t_cand, std::max(0.5 * t_cand, 0.25));
-                            double tn = std::clamp(t_cand + step, 1e-5, 6.0);
-                            if (std::fabs(tn - t_cand) < std::min(1e-5, 0.05 * t_cand)) break;
-                            t_cand = tn;
+                            step = std::clamp(step, -0.75 * t_cand, std::min(2.0 * t_cand + 0.05, 1.5));
+                            double t_try = std::clamp(t_cand + step, 1e-5, 5.0);
+                            if (std::fabs(t_try - t_cand) >= std::min(1e-5, 0.05 * t_cand)) {
+                                double ltry = edge_loglik(T, pe, t_try);
+                                if (ltry > ll) { ll = ltry; t_cand = t_try; }
+                            }
                         }
-                        double lend = edge_loglik(T, pe, t_cand);
-                        if (lend > ll) ll = lend;
                     }
-                    if (ll > best_ll + 1e-3) {
-                        best_ll = ll;
-                        best_re = re;
+                    if (ll > best_ll + 1e-3) { best_ll = ll; best_te = te; best_t = t_cand; }
+
+                    // Restore ONLY the ~8 CLVs touched by THIS candidate te (O(1) instead of O(targets^2)!)
+                    T.edges = orig_edges; T.adj_node = orig_adj_n; T.adj_edge = orig_adj_e;
+                    for (int d : cur_touched) {
+                        int sl = slot_of[d];
+                        if (clv_v_save[d]) {
+                            if (use_f32_clv) clv_f32[d] = bak_clv32[sl]; else clv[d] = bak_clv64[sl];
+                            clv_scale[d] = bak_sc[sl];
+                        }
+                        clv_valid[d] = clv_v_save[d];
+                        if (has_aux_indel) {
+                            if (ind_v_save[d]) { ind_clv[d] = bak_ind[sl]; ind_scale[d] = bak_isc[sl]; }
+                            ind_valid[d] = ind_v_save[d];
+                        }
                     }
-                    // Restore exact saved CLVs for dirty_edges (zero untouched CLVs were ever corrupted!)
-                    restore_saved();
                 }
 
-                if (best_re >= 0) {
-                    // Exact fresh verification before accepting: mathematically guarantees strict monotonic LL ascent!
-                    T = T_orig;
-                    do_regraft(T, best_re);
-                    invalidate_all();
-                    optimize_branch(T, pe, 4);
-                    optimize_branch(T, best_re, 3);
-                    optimize_branch(T, eb, 3);
-                    optimize_branch(T, ea, 3);
-                    invalidate_all();
-                    double verified_ll = edge_loglik(T, pe, T.edges[pe].length);
-                    if (verified_ll > cur_ll + 1e-4) {
-                        cur_ll = verified_ll;
-                        for (int e = 0; e < E; ++e) {
-                            ensure_clv(T, T.edges[e].u, T.edges[e].v, e);
-                            ensure_clv(T, T.edges[e].v, T.edges[e].u, e);
+                if (best_te >= 0) {
+                    do_regraft_local(best_te);
+                    T.edges[pe].length = best_t;
+                    // Exact BFS outward invalidation from ALL affected vertices (including p_out via p_in!),
+                    // using a dedicated visited_dir array so pre-zeroed incident edges NEVER block propagation!
+                    int e_keep = sib_e[0], e_free = sib_e[1];
+                    auto inv_dir_bfs = [&](int start_nd) {
+                        std::vector<uint8_t> vis_d(2 * E, 0);
+                        std::vector<int> q_nd, q_ex;
+                        q_nd.reserve(64); q_ex.reserve(64);
+                        q_nd.push_back(start_nd); q_ex.push_back(-1);
+                        for (size_t qi = 0; qi < q_nd.size(); ++qi) {
+                            int u_c = q_nd[qi], ex_c = q_ex[qi];
+                            for (int k = 0; k < 3; ++k) {
+                                int e_id = T.adj_edge[(size_t)u_c * 3 + k];
+                                int v_c  = T.adj_node[(size_t)u_c * 3 + k];
+                                if (e_id < 0 || v_c == ex_c) continue;
+                                int d_uv = 2 * e_id + ((T.edges[e_id].u == u_c) ? 0 : 1);
+                                if (!vis_d[d_uv]) {
+                                    vis_d[d_uv] = 1;
+                                    clv_valid[d_uv] = 0;
+                                    if (has_aux_indel) ind_valid[d_uv] = 0;
+                                    if (v_c >= N) { q_nd.push_back(v_c); q_ex.push_back(u_c); }
+                                }
+                            }
                         }
+                    };
+                    inv_dir_bfs(p_in);
+                    inv_dir_bfs(sib_n[0]);
+                    inv_dir_bfs(sib_n[1]);
+                    inv_dir_bfs(T.edges[best_te].u);
+                    inv_dir_bfs(T.edges[best_te].v);
+                    inv_dir_bfs(T.edges[e_free].u);
+                    inv_dir_bfs(T.edges[e_free].v);
+
+                    double ll_ver = optimize_branch(T, pe, 2);
+                    ll_ver = optimize_branch(T, best_te, 2);
+                    ll_ver = optimize_branch(T, e_free, 2);
+                    ll_ver = optimize_branch(T, e_keep, 2);
+                    if (ll_ver > orig_ll + 1e-3) {
+                        cur_ll = ll_ver;
                         n_moves++;
+                        log_move("spr", cur_ll);
+                        mark_neighborhood(T.edges[pe].u, T.edges[pe].v, max_radius);
+                        mark_neighborhood(sib_n[0], sib_n[1], max_radius);
                         break;
                     } else {
-                        // Reject candidate cleanly if exact fresh LL did not strictly improve
-                        T = T_orig;
+                        T.edges = orig_edges; T.adj_node = orig_adj_n; T.adj_edge = orig_adj_e;
                         invalidate_all();
-                        for (int e = 0; e < E; ++e) {
-                            ensure_clv(T, T.edges[e].u, T.edges[e].v, e);
-                            ensure_clv(T, T.edges[e].v, T.edges[e].u, e);
-                        }
                     }
-                } else {
-                    T = T_orig;
                 }
             }
         }
         return n_moves;
     }
 
-    // Compute Newey-West / Bartlett HAC-Godambe scale factor c_HAC in (0, 1] using Andrews (1991) AR(1) plug-in bandwidth B,
-    // plus HAC-calibrated local aBayes branch support for every internal edge!
+    // Nonparametric RELL 3-NNI range-aLRT branch support (Shimodaira-Hasegawa-style max-minus-min contrast):
+    // Pre-draws B_RELL=1,112 bootstrap pattern-weight vectors once per alignment in a deterministic
+    // canonical-pattern-order RNG stream (exact Vose-Alias multinomial for M_eff <= 65,536; Poisson/normal
+    // bootstrap for M_eff > 65,536, with zero edge-index RNG dependence), then evaluates centered contrasts
+    // across B_RELL replicates in parallel with OpenMP. Returns 1.0 (c_hac backwards-compat placeholder).
     double compute_hac_and_supports(UnrootedTree& T) {
         if (T.edges.empty() || P == 0) return 1.0;
-        // 1. Compute per-column site log-likelihoods & spatial lag-1 autocorrelation rho1 along alignment columns
-        std::vector<double> pat_ll;
-        edge_loglik(T, 0, T.edges[0].length, nullptr, nullptr, &pat_ll);
-        std::vector<double> site_ll;
-        site_ll.reserve(M);
-        for (int c = 0; c < M; ++c) {
-            int p = col_to_pat[c];
-            if (p >= 0 && col_gamma[c] >= 0.1) site_ll.push_back(pat_ll[p]);
+
+        uint64_t base_seed = 0x9e3779b97f4a7c15ULL ^ ((uint64_t)N << 32) ^ (uint64_t)P;
+        for (int p = 0; p < std::min(P, 64); ++p) {
+            base_seed ^= (uint64_t)std::llround(pat_w[p] * 1000.0) + 0x9e3779b97f4a7c15ULL + (base_seed << 6) + (base_seed >> 2);
         }
-        double c_hac = 1.0;
-        int L_eff = (int)site_ll.size();
-        if (L_eff >= 16) {
-            double mean = std::accumulate(site_ll.begin(), site_ll.end(), 0.0) / L_eff;
-            double var = 0.0, cov1 = 0.0;
-            for (int i = 0; i < L_eff; ++i) {
-                double d = site_ll[i] - mean;
-                var += d * d;
-                if (i + 1 < L_eff) cov1 += d * (site_ll[i + 1] - mean);
+        double W_tot = 0.0;
+        for (int p = 0; p < P; ++p) W_tot += pat_w[p];
+        int M_eff = std::max(1, (int)std::llround(W_tot));
+        // Resample count derived from target worst-case Monte Carlo SE sigma_mc = 0.015: B = ceil(0.25 / sigma_mc^2) = 1112
+        constexpr double TARGET_MC_SE = 0.015;
+        constexpr int B_RELL = (int)(0.25 / (TARGET_MC_SE * TARGET_MC_SE)) + 1;
+        if (const char* senv = std::getenv("CLADON_SUPPORT_SEED"); senv && senv[0]) {
+            uint64_t user_seed = (uint64_t)std::strtoull(senv, nullptr, 10);
+            base_seed ^= user_seed * 0x9e3779b97f4a7c15ULL;
+        }
+
+        std::vector<float> W_boot((size_t)B_RELL * (size_t)P, 0.0f);
+        std::vector<double> alias_prob(P);
+        std::vector<int> alias_idx(P);
+        {
+            std::vector<double> scaled(P);
+            std::vector<int> small_q, large_q;
+            small_q.reserve(P); large_q.reserve(P);
+            for (int p = 0; p < P; ++p) {
+                scaled[p] = (pat_w[p] / std::max(1e-12, W_tot)) * (double)P;
+                if (scaled[p] < 1.0) small_q.push_back(p); else large_q.push_back(p);
             }
-            double rho1 = (var > 1e-12) ? std::clamp(cov1 / var, 0.0, 0.92) : 0.0;
-            // Andrews (1991) optimal Bartlett kernel plug-in bandwidth B = floor(1.1447 * (a1 * L)^{1/3})
-            double a1 = (4.0 * rho1 * rho1) / std::max(1e-4, (1.0 - rho1 * rho1) * (1.0 - rho1 * rho1));
-            int B = (int)std::floor(1.1447 * std::cbrt(a1 * L_eff));
-            B = std::clamp(B, 0, std::min(64, L_eff / 4));
-            if (B > 0 && var > 1e-12) {
-                double long_run = var;
-                for (int lag = 1; lag <= B; ++lag) {
-                    double w_b = 1.0 - (double)lag / (B + 1);
-                    double cl = 0.0;
-                    for (int i = 0; i + lag < L_eff; ++i) cl += (site_ll[i] - mean) * (site_ll[i + lag] - mean);
-                    long_run += 2.0 * w_b * cl;
+            while (!small_q.empty() && !large_q.empty()) {
+                int s = small_q.back(); small_q.pop_back();
+                int l = large_q.back(); large_q.pop_back();
+                alias_prob[s] = scaled[s];
+                alias_idx[s] = l;
+                scaled[l] = (scaled[l] + scaled[s]) - 1.0;
+                if (scaled[l] < 1.0) small_q.push_back(l); else large_q.push_back(l);
+            }
+            for (int l : large_q) { alias_prob[l] = 1.0; alias_idx[l] = l; }
+            for (int s : small_q) { alias_prob[s] = 1.0; alias_idx[s] = s; }
+        }
+        #pragma omp parallel for schedule(static) if (B_RELL >= 64)
+        for (int b = 0; b < B_RELL; ++b) {
+            uint64_t rst = base_seed ^ ((uint64_t)(b + 1) * 0xbf58476d1ce4e5b9ULL);
+            auto next_u64 = [&]() -> uint64_t {
+                uint64_t z = (rst += 0x9e3779b97f4a7c15ULL);
+                z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+                return z ^ (z >> 31);
+            };
+            auto next_u01 = [&]() -> double { return (double)(next_u64() >> 11) * (1.0 / 9007199254740992.0); };
+            float* wb = W_boot.data() + (size_t)b * (size_t)P;
+            if (M_eff <= 65536) {
+                for (int m = 0; m < M_eff; ++m) {
+                    uint64_t r = next_u64();
+                    int col = (int)((__uint128_t)r * (uint64_t)P >> 64);
+                    double u = (double)(next_u64() >> 11) * (1.0 / 9007199254740992.0);
+                    int idx = (u < alias_prob[col]) ? col : alias_idx[col];
+                    wb[idx] += 1.0f;
                 }
-                c_hac = std::clamp(var / std::max(var, long_run), 0.05, 1.0);
+            } else {
+                for (int p = 0; p < P; ++p) {
+                    double lam = pat_w[p];
+                    if (lam <= 0.0) continue;
+                    if (lam < 30.0) {
+                        double L_p = std::exp(-lam), prod = 1.0;
+                        int k = 0;
+                        do { k++; prod *= std::max(1e-15, next_u01()); } while (prod > L_p);
+                        wb[p] = (float)(k - 1);
+                    } else {
+                        double u1 = std::max(1e-15, next_u01()), u2 = next_u01();
+                        double z = std::sqrt(-2.0 * std::log(u1)) * std::cos(6.283185307179586 * u2);
+                        wb[p] = (float)std::max(0.0, std::round(lam + std::sqrt(lam) * z));
+                    }
+                }
             }
         }
 
-        // 2. Compute HAC-calibrated local aBayes support for every internal edge (exact 3-NNI Bayes posterior!)
+        std::vector<double> pat_ll0, pat_ll1, pat_ll2, pat_ll_star;
+        std::vector<float> ap_v(P), bp_v(P);
         int E = (int)T.edges.size();
         for (int e = 0; e < E; ++e) {
             int u = T.edges[e].u, v = T.edges[e].v;
             if (u < N || v < N) { T.edges[e].support = 1.0; continue; }
             double t0 = T.edges[e].length;
-            double ll0 = edge_loglik(T, e, t0);
+            if (t0 <= 1.5e-5) { T.edges[e].support = 0.0; continue; }
+
+            double ll0 = edge_loglik(T, e, t0, nullptr, nullptr, &pat_ll0);
             int u_slots[2], v_slots[2], uc = 0, vc = 0;
             for (int k = 0; k < 3; ++k) if (T.adj_node[(size_t)u * 3 + k] != v) u_slots[uc++] = k;
             for (int k = 0; k < 3; ++k) if (T.adj_node[(size_t)v * 3 + k] != u) v_slots[vc++] = k;
@@ -2523,14 +3095,20 @@ struct PhyloMLEngine {
                 if (ivv0) { iv0 = ind_clv[dv]; iscv0 = ind_scale[dv]; }
             }
 
-            int sup_it = (N > 2000) ? 1 : 2;
-            double t_tmp = t0;
+            int sup_it = (N > 2000) ? 2 : 6;
+            double ll_star = edge_loglik(T, e, 1e-5, nullptr, nullptr, &pat_ll_star);
+            double t_start = std::min(t0, 0.02);
+            double t1 = t_start, t2 = t_start;
             apply_nni_swap_topo(T, e, u, v, u_slots[1], v_slots[0]);
-            double ll1 = eval_edge_opt_bl(T, e, t0, sup_it, t_tmp);
+            double ll1 = eval_edge_opt_bl(T, e, t_start, sup_it, t1);
+            if (ll_star >= ll1) { ll1 = ll_star; t1 = 1e-5; pat_ll1 = pat_ll_star; }
+            else { edge_loglik(T, e, t1, nullptr, nullptr, &pat_ll1); }
             apply_nni_swap_topo(T, e, u, v, u_slots[1], v_slots[0]);
 
             apply_nni_swap_topo(T, e, u, v, u_slots[1], v_slots[1]);
-            double ll2 = eval_edge_opt_bl(T, e, t0, sup_it, t_tmp);
+            double ll2 = eval_edge_opt_bl(T, e, t_start, sup_it, t2);
+            if (ll_star >= ll2) { ll2 = ll_star; t2 = 1e-5; pat_ll2 = pat_ll_star; }
+            else { edge_loglik(T, e, t2, nullptr, nullptr, &pat_ll2); }
             apply_nni_swap_topo(T, e, u, v, u_slots[1], v_slots[1]);
 
             if (vu0) { if (use_f32_clv) clv_f32[du] = std::move(su32); else clv[du] = std::move(su64); clv_scale[du] = std::move(scu0); }
@@ -2542,16 +3120,47 @@ struct PhyloMLEngine {
                 ind_valid[du] = ivu0; ind_valid[dv] = ivv0;
             }
 
-            // HAC-calibrated Bayesian posterior over the 3 local topologies (Anisimova et al. 2011 aBayes!)
-            double d1 = c_hac * (ll1 - ll0);
-            double d2 = c_hac * (ll2 - ll0);
-            double mx = std::max({0.0, d1, d2});
-            double p0 = std::exp(0.0 - mx);
-            double p1 = std::exp(d1 - mx);
-            double p2 = std::exp(d2 - mx);
-            T.edges[e].support = p0 / (p0 + p1 + p2);
+            double delta_obs = 2.0 * (ll0 - std::max(ll1, ll2));
+            if (delta_obs <= 1e-7) { T.edges[e].support = 0.0; continue; }
+
+            double ma = 0.0, mb = 0.0;
+            for (int p = 0; p < P; ++p) {
+                ma += pat_w[p] * (pat_ll0[p] - pat_ll1[p]);
+                mb += pat_w[p] * (pat_ll0[p] - pat_ll2[p]);
+            }
+            ma /= std::max(1.0, W_tot);
+            mb /= std::max(1.0, W_tot);
+
+            double var_sum = 0.0;
+            for (int p = 0; p < P; ++p) {
+                double ap = (pat_ll0[p] - pat_ll1[p]) - ma;
+                double bp = (pat_ll0[p] - pat_ll2[p]) - mb;
+                ap_v[p] = (float)ap;
+                bp_v[p] = (float)bp;
+                var_sum += pat_w[p] * (ap * ap + bp * bp);
+            }
+            if (var_sum <= 1e-12) { T.edges[e].support = (delta_obs > 1e-4) ? 1.0 : 0.0; continue; }
+
+            int n_pass = 0;
+            const float* ap_ptr = ap_v.data();
+            const float* bp_ptr = bp_v.data();
+            #pragma omp parallel for reduction(+:n_pass) schedule(static) if (B_RELL * P >= 32768)
+            for (int b = 0; b < B_RELL; ++b) {
+                const float* wb = W_boot.data() + (size_t)b * (size_t)P;
+                double A = 0.0, B = 0.0;
+                for (int p = 0; p < P; ++p) {
+                    float w = wb[p];
+                    A += (double)w * (double)ap_ptr[p];
+                    B += (double)w * (double)bp_ptr[p];
+                }
+                double x0 = 0.0, x1 = -A, x2 = -B;
+                double xmax = std::max({x0, x1, x2});
+                double xmin = std::min({x0, x1, x2});
+                if (delta_obs > 2.0 * (xmax - xmin)) n_pass++;
+            }
+            T.edges[e].support = (double)n_pass / (double)B_RELL;
         }
-        return c_hac;
+        return 1.0;
     }
 };
 

@@ -525,3 +525,53 @@ def test_closely_related_dna_tree_preserves_short_branches_and_topology():
     m_t0 = re.search(r"t0:([0-9.]+)", tr4.newick)
     m_t1 = re.search(r"t1:([0-9.]+)", tr4.newick)
     assert m_t0 and m_t1 and float(m_t0.group(1)) <= 2e-5 and float(m_t1.group(1)) <= 2e-5
+
+
+def test_ctmc_tables_canonical_integrity():
+    """Verify bundled CTMC substitution matrices match published LG/WAG/JTT/Q.pfam/3Di tables and exact eigendecompositions."""
+    import hashlib
+    from pathlib import Path
+    import cladon
+
+    AA = "ACDEFGHIKLMNPQRSTVWY"
+    npz_path = Path(cladon.__file__).resolve().parent / "data" / "ctmc_tables.npz"
+    z = np.load(npz_path)
+
+    # Exact canonical published Le & Gascuel (2008) entries for the 6 pairs corrected in v1.4.0
+    for a, b, expected in [
+        ("C", "M", 0.893680),
+        ("I", "P", 0.078281),
+        ("K", "P", 0.390322),
+        ("L", "P", 0.249060),
+        ("M", "P", 0.099849),
+        ("L", "S", 0.182287),
+    ]:
+        i, j = AA.index(a), AA.index(b)
+        assert abs(float(z["R_lg"][i, j]) - expected) < 1e-12
+        assert abs(float(z["R_lg"][j, i]) - expected) < 1e-12
+
+    expected_sha = {'R_lg': '351bf2efc2782dd24cb926e1b7427fcddec696326bef6c81580489e42d9cee9d', 'pi_lg': '5b5179af9a73f2dcead2c6615537a94682ce0070fd604c670f1bb002a9dd82de', 'R_wag': '86dd6c676082daac8eee947bb847046ef52dcc746405014f2ace685e35a52473', 'pi_wag': 'b9c8e32d92ae2e2b5ce5413102f08da77ae8ece723979223a3225912a246f499', 'R_jtt': 'dbd5dbd23e4b3da23fbb50377fd251bbbac8885d5a1e4031db15215a9415f159', 'pi_jtt': '564e465d01261f74977d2ef06390a123216ce28d511d09d7e7d1bac743888cd0', 'R_qpfam': 'e5a6749e01c5690786d72e95152d1dd38593a74c519d4b60350951e50b7d4f17', 'pi_qpfam': '389ff06f4358d1ad8bedc4807aa66ddf360c72642cb537ad7b775fce2e9b1c2b', 'c20_pi': '8371cd71ee5d7fc671742affd949b00b9003a42a7048dca70af974064043eec2', 'R_3di': '2adb1b532f758d90925b99adb46ca914160ce4cdb7f1b7e11d0b2f426d2a26c4', 'pi_3di': '33417e82619afbf157099cd2904c418212b106c1ed9dd107a14eb37f796a782a'}
+    for key, exp_hex in expected_sha.items():
+        got = hashlib.sha256(np.ascontiguousarray(z[key], dtype="<f8").tobytes()).hexdigest()
+        assert got == exp_hex, f"Table {key} checksum mismatch: {got} != {exp_hex}"
+
+    # Exact Q reconstruction, detailed balance, unit rate, and eigensystem parity for LG, WAG, JTT, Q.pfam, 3Di, and all 20 C20 profiles
+    for name in ("lg", "wag", "jtt", "qpfam", "3di"):
+        R, pi, Q, ev, U, Uinv = z[f"R_{name}"], z[f"pi_{name}"], z[f"Q_{name}"], z[f"ev_{name}"], z[f"U_{name}"], z[f"Uinv_{name}"]
+        assert np.max(np.abs(R - R.T)) < 1e-12
+        assert abs(float(pi.sum()) - 1.0) < 1e-12
+        assert np.max(np.abs(Q.sum(axis=1))) < 1e-12
+        assert abs(float(-np.sum(pi * np.diag(Q))) - 1.0) < 1e-12
+        assert np.max(np.abs(pi[:, None] * Q - (pi[:, None] * Q).T)) < 1e-12
+        assert np.max(np.abs(U @ np.diag(ev) @ Uinv - Q)) < 1e-11
+        assert np.max(np.abs(U @ Uinv - np.eye(20))) < 1e-11
+
+    R_lg = z["R_lg"]
+    for k in range(20):
+        pi = z["c20_pi"][k]
+        Q_exp = R_lg * pi[None, :]
+        np.fill_diagonal(Q_exp, 0.0)
+        np.fill_diagonal(Q_exp, -Q_exp.sum(axis=1))
+        Q_exp = Q_exp / float(-np.sum(pi * np.diag(Q_exp)))
+        assert np.max(np.abs(z["c20_Q"][k] - Q_exp)) < 1e-12
+        assert np.max(np.abs(z["c20_U"][k] @ np.diag(z["c20_ev"][k]) @ z["c20_Uinv"][k] - Q_exp)) < 1e-11

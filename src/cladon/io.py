@@ -71,97 +71,107 @@ def write_fasta(path: str, records: Sequence[Tuple[str, str]], wrap: int = 80) -
 
 
 def detect_alphabet(seqs: Sequence[str]) -> str:
-    """Auto-detect 'rna', 'dna', or 'protein' strictly from ungapped sequence composition."""
-    tot = 0
+    """Detect whether sequences are 'dna', 'rna', or 'protein' from full-input character composition.
+    Scans all sequences and positions (exact row- and column-order invariance), excludes gap and
+    unknown symbols ('-', '.', '*', '?', whitespace, 'X') from the denominator, and classifies as
+    DNA/RNA iff canonical nucleotide bases (A/C/G/T/U/N) comprise >= 90% of remaining letters
+    (so X-masked DNA is detected as 'dna' while peptides lacking E/F/I/L/P/Q remain 'protein')."""
     nuc = 0
-    n_u = 0
-    n_t = 0
+    u_cnt = 0
+    t_cnt = 0
+    tot = 0
     for s in seqs:
         u = s.upper()
-        n_skip = u.count("-") + u.count(".") + u.count(" ") + u.count("*") + u.count("?")
-        L = len(u) - n_skip
-        if L <= 0:
-            continue
-        tot += L
-        ca = u.count("A")
-        cc = u.count("C")
-        cg = u.count("G")
-        ct = u.count("T")
-        cu = u.count("U")
-        cn = u.count("N")
-        nuc += ca + cc + cg + ct + cu + cn
-        n_u += cu
-        n_t += ct
-    if tot == 0:
+        n_a = u.count("A")
+        n_c = u.count("C")
+        n_g = u.count("G")
+        n_t = u.count("T")
+        n_u = u.count("U")
+        n_n = u.count("N")
+        nuc += n_a + n_c + n_g + n_t + n_u + n_n
+        u_cnt += n_u
+        t_cnt += n_t
+        skip = (
+            u.count("-") + u.count(".") + u.count("*") + u.count("?")
+            + u.count(" ") + u.count("\t") + u.count("\r") + u.count("\n")
+            + u.count("X")
+        )
+        tot += len(u) - skip
+    if tot <= 0:
         return "protein"
-    if (nuc / tot) >= 0.90:
-        return "rna" if n_u > n_t else "dna"
+    if nuc / tot >= 0.90:
+        return "rna" if u_cnt > t_cnt else "dna"
     return "protein"
+
+def _revcomp_clean_dna(seq: str) -> str:
+    return seq.translate(str.maketrans("ACGTUacgtuMRWSYKVHDBmrwsykvhdb", "TGCAAtgcaaKYWSRMBDHVkywsrmbdhv"))[::-1]
 
 
 def detect_coding_orf(seqs: Sequence[str], alpha: float = 0.01) -> Tuple[bool, int, float]:
     """
-    Exact single-sequence non-coding ORF null test across reading frames f in {0, 1, 2}:
-    Under an i.i.d. nucleotide null with empirical base frequencies (pA, pC, pG, pT),
-    the stop-codon probability per triplet is p_stop = pT*pA*pA + pT*pA*pG + pT*pG*pA.
-    The exact probability that a non-coding sequence of m_med internal codons has zero internal
-    stop codons in frame f is (1 - p_stop)^m_med; applying a union bound across all 3 frames gives
-    p = min(1, 3 * (1 - p_stop)^m_med). Evaluated on a single median-length sequence (n_eff = 1,
-    zero phylogenetic sample-size inflation) and requiring >= 90% of sequences to be stop-free in frame f.
-    Returns (is_coding, best_frame, p_value).
+    Exact single-sequence non-coding ORF null test across all 6 reading frames
+    (forward frames 0, 1, 2 and reverse-complement frames 3, 4, 5 representing RC + 0, 1, 2):
+    Under an i.i.d. nucleotide null with empirical base frequencies on that strand,
+    p_stop = pT*pA*pA + pT*pA*pG + pT*pG*pA, and the union bound across all 6 frames gives
+    p = min(1, 6 * (1 - p_stop)^m_med). Evaluated on the median-length stop-free sequence
+    requiring >= 90% of unique sequences to be stop-free in that frame.
+    Returns (is_coding, best_frame_0_to_5, p_value), where frame >= 3 denotes reverse-complement frame (frame - 3).
     """
     cleaned = [s.replace("-", "").replace(".", "").upper().replace("U", "T") for s in seqs]
-    uniq = sorted({s for s in cleaned if len(s) >= 60})
-    if len(uniq) < 2:
+    uniq_fwd = sorted({s for s in cleaned if len(s) >= 60})
+    if len(uniq_fwd) < 2:
         return False, 0, 1.0
-
-    ca = sum(s.count("A") for s in uniq)
-    cc = sum(s.count("C") for s in uniq)
-    cg = sum(s.count("G") for s in uniq)
-    ct = sum(s.count("T") for s in uniq)
-    tot = ca + cc + cg + ct
-    if tot < 120:
-        return False, 0, 1.0
-    pA, pC, pG, pT = ca / tot, cc / tot, cg / tot, ct / tot
-    p_stop = pT * pA * pA + pT * pA * pG + pT * pG * pA
-    if p_stop <= 1e-4 or p_stop >= 0.5:
-        return False, 0, 1.0
-    log_1mp = math.log(1.0 - p_stop)
+    uniq_rc = sorted(_revcomp_clean_dna(s) for s in uniq_fwd)
+    rc_canon = (uniq_rc < uniq_fwd)
     stops = {"TAA", "TAG", "TGA"}
 
-    best_frame = 0
-    best_p = 1.0
-    best_frac = 0.0
-    for f in (0, 1, 2):
-        n_ok = 0
-        lens_ok = []
-        for s in uniq:
-            sub = s[f:]
-            nc = len(sub) // 3
-            internal = max(0, nc - 1)
-            if internal < 20:
+    def eval_strand(uniq_s, frame_offset: int):
+        ca = sum(s.count("A") for s in uniq_s)
+        cc = sum(s.count("C") for s in uniq_s)
+        cg = sum(s.count("G") for s in uniq_s)
+        ct = sum(s.count("T") for s in uniq_s)
+        tot = ca + cc + cg + ct
+        if tot < 120:
+            return []
+        pA, pC, pG, pT = ca / tot, cc / tot, cg / tot, ct / tot
+        p_stop = pT * pA * pA + pT * pA * pG + pT * pG * pA
+        if p_stop <= 1e-4 or p_stop >= 0.5:
+            return []
+        log_1mp = math.log(1.0 - p_stop)
+        cands = []
+        for f in (0, 1, 2):
+            n_ok = 0
+            lens_ok = []
+            for s in uniq_s:
+                sub = s[f:]
+                nc = len(sub) // 3
+                internal = max(0, nc - 1)
+                if internal < 20:
+                    continue
+                has_stop = False
+                for i in range(internal):
+                    if sub[3 * i : 3 * i + 3] in stops:
+                        has_stop = True
+                        break
+                if not has_stop:
+                    n_ok += 1
+                    lens_ok.append(internal)
+            frac = n_ok / len(uniq_s)
+            if frac < 0.90 or not lens_ok:
                 continue
-            has_stop = False
-            for i in range(internal):
-                if sub[3 * i : 3 * i + 3] in stops:
-                    has_stop = True
-                    break
-            if not has_stop:
-                n_ok += 1
-                lens_ok.append(internal)
-        frac = n_ok / len(uniq)
-        if frac < 0.90 or not lens_ok:
-            continue
-        lens_ok.sort()
-        m_med = lens_ok[len(lens_ok) // 2]
-        p_val = min(1.0, 3.0 * math.exp(m_med * log_1mp))
-        if p_val < best_p or (p_val == best_p and frac > best_frac):
-            best_p = p_val
-            best_frame = f
-            best_frac = frac
+            lens_ok.sort()
+            m_med = lens_ok[len(lens_ok) // 2]
+            p_val = min(1.0, 6.0 * math.exp(m_med * log_1mp))
+            is_canon_strand = (frame_offset == 3) if rc_canon else (frame_offset == 0)
+            cands.append((p_val, -frac, -m_med, 0 if is_canon_strand else 1, f, frame_offset + f))
+        return cands
 
-    return (best_p < alpha and best_frac >= 0.90), best_frame, best_p
-
+    all_cands = eval_strand(uniq_fwd, 0) + eval_strand(uniq_rc, 3)
+    if not all_cands:
+        return False, 0, 1.0
+    all_cands.sort()
+    best_p, _, _, _, _, best_f = all_cands[0]
+    return (best_p <= alpha), best_f, best_p
 
 @dataclass
 class CanonicalDataset:
