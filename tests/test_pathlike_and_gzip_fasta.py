@@ -2,7 +2,13 @@
 from __future__ import annotations
 
 import gzip
+import zlib
+import os
+import threading
+import time
 from pathlib import Path
+
+import pytest
 
 import cladon
 from cladon.io import parse_fasta, write_fasta
@@ -54,3 +60,40 @@ def test_engine_apis_accept_pathlib_and_gzip_inputs(tmp_path: Path):
         f.write(f">t4\n{base_recs[0][1]}\n")
     added = cladon.add_to_alignment(aln_path, extra_gz, device="cpp_lite")
     assert len(added.names) == 4
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFO requires POSIX os.mkfifo")
+@pytest.mark.parametrize("compressed", [False, True])
+def test_parse_fasta_reads_non_seekable_fifo_in_single_open(tmp_path: Path, compressed: bool):
+    recs = [("s1", "ACGTACGTACGT"), ("s2", "TGCATGCATGCA")]
+    raw = "".join(f">{nm}\n{sq}\n" for nm, sq in recs).encode("utf-8")
+    payload = gzip.compress(raw) if compressed else raw
+    fifo = tmp_path / ("in.fa.gz" if compressed else "in.fa")
+    os.mkfifo(fifo)
+
+    def _writer() -> None:
+        with open(fifo, "wb", buffering=0) as w:
+            # Write 1 byte first to exercise short-read peek handling on pipes.
+            w.write(payload[:1])
+            time.sleep(0.01)
+            w.write(payload[1:])
+
+    t = threading.Thread(target=_writer, daemon=True)
+    t.start()
+    try:
+        assert parse_fasta(fifo) == recs
+    finally:
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+
+
+def test_parse_fasta_rejects_corrupt_or_truncated_gzip(tmp_path: Path):
+    trunc = tmp_path / "trunc.fa.gz"
+    trunc.write_bytes(gzip.compress(b">s1\nACGTACGT\n")[:10])
+    with pytest.raises((EOFError, gzip.BadGzipFile, zlib.error, OSError)):
+        parse_fasta(trunc)
+
+    corrupt = tmp_path / "corrupt.fa.gz"
+    corrupt.write_bytes(b"\x1f\x8b\x08\x00not_a_valid_gzip_payload")
+    with pytest.raises((EOFError, gzip.BadGzipFile, zlib.error, OSError)):
+        parse_fasta(corrupt)

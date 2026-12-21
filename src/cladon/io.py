@@ -1,7 +1,9 @@
 """Canonical sequence I/O, SHA-256 deduplication, 64-bit vectorized encoding, ORF detection, and Eulerian decoys."""
 from __future__ import annotations
+import contextlib
 import gzip
 import hashlib
+import io
 import math
 import os
 from dataclasses import dataclass
@@ -39,14 +41,54 @@ _DNA_ALN_LUT[ord(".")] = 4
 _3DI_LUT = _AA_LUT
 
 
+class _PrefixReader(io.RawIOBase):
+    """Prepend sniffed header bytes ahead of an open binary stream (e.g. short-read pipe)."""
+
+    def __init__(self, prefix: bytes, stream: io.BufferedIOBase) -> None:
+        self._prefix = prefix
+        self._pos = 0
+        self._stream = stream
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b: bytearray | memoryview) -> int:
+        mv = memoryview(b).cast("B")
+        if self._pos < len(self._prefix):
+            n = min(len(mv), len(self._prefix) - self._pos)
+            mv[:n] = self._prefix[self._pos : self._pos + n]
+            self._pos += n
+            return n
+        data = self._stream.read(len(mv))
+        if not data:
+            return 0
+        n = len(data)
+        mv[:n] = data
+        return n
+
+
 def parse_fasta(path: str | os.PathLike[str]) -> List[Tuple[str, str]]:
     records: List[Tuple[str, str]] = []
     cur_name = None
     buf: List[str] = []
-    with open(path, "rb") as fb:
-        is_gz = fb.read(2) == b"\x1f\x8b"
-    opener = gzip.open if is_gz else open
-    with opener(path, "rt", encoding="utf-8", errors="replace") as f:
+    with contextlib.ExitStack() as stack:
+        fb = stack.enter_context(open(path, "rb"))
+        head = fb.peek(2)[:2]
+        stream: io.BufferedIOBase = fb
+        if len(head) < 2:
+            head = fb.read(2)
+            while len(head) < 2:
+                more = fb.read(2 - len(head))
+                if not more:
+                    break
+                head += more
+            stream = io.BufferedReader(_PrefixReader(head, fb))
+        bin_stream = (
+            stack.enter_context(gzip.GzipFile(fileobj=stream, mode="rb"))
+            if head == b"\x1f\x8b"
+            else stream
+        )
+        f = stack.enter_context(io.TextIOWrapper(bin_stream, encoding="utf-8", errors="replace"))
         for line in f:
             line = line.strip()
             if not line:
@@ -65,6 +107,7 @@ def parse_fasta(path: str | os.PathLike[str]) -> List[Tuple[str, str]]:
 
 
 def write_fasta(path: str | os.PathLike[str], records: Sequence[Tuple[str, str]], wrap: int = 80) -> None:
+    """Write FASTA records as plain UTF-8 text (including for *.gz output paths)."""
     with open(path, "w", encoding="utf-8") as f:
         for name, seq in records:
             f.write(f">{name}\n")
