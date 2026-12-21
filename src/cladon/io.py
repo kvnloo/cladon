@@ -1,7 +1,9 @@
 """Canonical sequence I/O, SHA-256 deduplication, 64-bit vectorized encoding, ORF detection, and Eulerian decoys."""
 from __future__ import annotations
+import gzip
 import hashlib
 import math
+import os
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
@@ -37,11 +39,14 @@ _DNA_ALN_LUT[ord(".")] = 4
 _3DI_LUT = _AA_LUT
 
 
-def parse_fasta(path: str) -> List[Tuple[str, str]]:
+def parse_fasta(path: str | os.PathLike[str]) -> List[Tuple[str, str]]:
     records: List[Tuple[str, str]] = []
     cur_name = None
     buf: List[str] = []
-    with open(path, "r", encoding="utf-8", errors="replace") as f:
+    with open(path, "rb") as fb:
+        is_gz = fb.read(2) == b"\x1f\x8b"
+    opener = gzip.open if is_gz else open
+    with opener(path, "rt", encoding="utf-8", errors="replace") as f:
         for line in f:
             line = line.strip()
             if not line:
@@ -59,7 +64,7 @@ def parse_fasta(path: str) -> List[Tuple[str, str]]:
     return records
 
 
-def write_fasta(path: str, records: Sequence[Tuple[str, str]], wrap: int = 80) -> None:
+def write_fasta(path: str | os.PathLike[str], records: Sequence[Tuple[str, str]], wrap: int = 80) -> None:
     with open(path, "w", encoding="utf-8") as f:
         for name, seq in records:
             f.write(f">{name}\n")
