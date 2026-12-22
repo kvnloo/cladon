@@ -240,8 +240,10 @@ template<int S> struct Data {
         vector<uint8_t> cols((size_t)n * m);
         vector<int> rank(m); std::iota(rank.begin(), rank.end(), 0);
         for (int s = 0; s < m; ++s)
-            for (int i = 0; i < n; ++i)
-                cols[(size_t)s * n + i] = raw[(size_t)i * m + s];
+            for (int i = 0; i < n; ++i) {
+                uint8_t v = raw[(size_t)i * m + s];
+                cols[(size_t)s * n + i] = (v < (uint8_t)S) ? v : (uint8_t)S;
+            }
         auto cmp = [&](int a, int b) { return std::memcmp(&cols[(size_t)a * n], &cols[(size_t)b * n], n) < 0; };
         std::sort(rank.begin(), rank.end(), cmp);
         vector<int> rep;
