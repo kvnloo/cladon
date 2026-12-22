@@ -5,7 +5,7 @@
 //   I1: Exact 4-branch path-conditional SPR profiling (stem + target halves + suppressed merged edge)
 //   I2: Single all-parameter fit (Fréchet-adjoint sufficient stats + Hellinger projected L-BFGS m=16)
 //   I3: Linearized 1-jump bridge NNI screen + streamed O(E+P) 5-branch quartet polish (fed back!)
-//   I4: Radius-free rate-stratified Fitch Pareto nomination with O(N log N) diameter horizon
+//   I4: Radius-free rate-stratified Fitch Pareto nomination with logarithmic-depth diameter horizon
 // Numerically guarded (dead-rate shift freeze, zero-denom guards, lane-wise
 // power-of-two path rescaling, log-space RatePareto weights, division-free dwell storage, 5-branch quartet RELL support).
 // =================================================================================================
@@ -22,6 +22,7 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <variant>
 #include <utility>
 #include <vector>
 
@@ -70,7 +71,7 @@ inline bool any_tiny_pos(const V& x) {
 // =================================================================================================
 // Boost-free exact Yang (1994) mean-of-quantile Gamma(alpha, alpha) categories (monotone 1e-4..1e8!)
 // Uses regularized incomplete gamma P(a,x)/Q(a,x) with Wilson-Hilferty + Halley/bisection inversion,
-// and exact asymptotic Cornish-Fisher / Gaussian-mean formula for alpha > 1e4 (0 non-monotonicity!).
+// and exact 4-term asymptotic Cornish-Fisher quartile integral for alpha >= 1e3 (< 3e-10 vs. SciPy, 0 non-monotonicity).
 // =================================================================================================
 inline double reg_gamma_p(double a, double x) {
     if (x <= 0.0) return 0.0;
@@ -119,12 +120,23 @@ inline double inv_reg_gamma_p(double a, double p) {
 
 inline Rates gamma_categories(double alpha) {
     Rates r{};
-    if (alpha >= 1e4) {
-        // Exact Gaussian-limit mean of quartiles of Normal(1, 1/alpha):
-        // E[Z | q_{k-1} < Z < q_k] = 4 * (phi(z_{k-1}) - phi(z_k)), z = {-inf, -0.6744897501960817, 0, +0.6744897501960817, +inf}
-        static constexpr double Z_MEAN[4] = {-1.2711085156544882, -0.3248292731466016, 0.3248292731466016, 1.2711085156544882};
-        double inv_sa = 1.0 / std::sqrt(alpha);
-        for (int k = 0; k < 4; ++k) r[k] = std::max(1e-12, 1.0 + Z_MEAN[k] * inv_sa);
+    if (alpha >= 1e3) {
+        // Closed-form 4-term Cornish-Fisher integral of q_p(alpha)/alpha over quartiles (exact to < 1e-12 at alpha = 1e4,
+        // eliminating the 3e-5 discontinuity and keeping central-difference shape gradients continuous across alpha = 1e4).
+        static constexpr double Z[3] = {-0.6744897501960817, 0.0, 0.6744897501960817};
+        static constexpr double PHI[3] = {0.31777657273197524, 0.3989422804014327, 0.31777657273197524};
+        double u = 1.0 / std::sqrt(alpha), u2 = u * u, u3 = u2 * u, u4 = u2 * u2;
+        double G[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
+        for (int i = 0; i < 3; ++i) {
+            double zk = Z[i], z2 = zk * zk, z3 = z2 * zk;
+            G[i + 1] = -PHI[i] * (u + (zk / 3.0) * u2 + ((z2 - 5.0) / 36.0) * u3 - ((3.0 * z3 + 16.0 * zk) / 810.0) * u4);
+        }
+        double mean = 0.0;
+        for (int k = 0; k < 4; ++k) {
+            r[k] = std::max(1e-12, 1.0 + 4.0 * (G[k + 1] - G[k]));
+            mean += 0.25 * r[k];
+        }
+        for (int k = 0; k < 4; ++k) r[k] /= mean;
         return r;
     }
     double prev = 0.0;
@@ -401,11 +413,142 @@ template<int S> struct Conditional {
     }
 };
 
+// Ershov-numbered post-order schedule for O(log N)-slot forward root evaluation on edge 0.
+struct LivePlan {
+    struct Step { int d, left, right, store; };
+    vector<Step> path;
+    int slots = 0, r0 = -1, r1 = -1;
+    LivePlan() = default;
+    explicit LivePlan(const Graph& g) {
+        const int m = 2 * g.E;
+        vector<int> need(m, 0), loc(m, -1);
+        for (int j = 0; j <= g.E; ++j) {
+            int d = g.order[j];
+            if (g.src[d] < g.n) need[d] = 1;
+            else {
+                auto [a, b] = g.child[d];
+                require(need[a] > 0 && need[b] > 0, "invalid post-order");
+                need[d] = std::max(need[a], need[b]) + (need[a] == need[b]);
+            }
+        }
+        path.reserve(g.E + 1);
+        vector<int> stack, free_slots;
+        if (need[1] > need[0]) stack = {0, 1};
+        else stack = {1, 0};
+        while (!stack.empty()) {
+            int x = stack.back(); stack.pop_back();
+            int d = (x < 0) ? ~x : x;
+            if (g.src[d] < g.n) {
+                int id = free_slots.empty() ? slots++ : free_slots.back();
+                if (!free_slots.empty()) free_slots.pop_back();
+                loc[d] = id;
+                path.push_back({d, -1, -1, id});
+                continue;
+            }
+            auto [a, b] = g.child[d];
+            if (x < 0) {
+                require(loc[a] >= 0 && loc[b] >= 0 && loc[a] != loc[b], "missing live child");
+                loc[d] = loc[a];
+                path.push_back({d, loc[a], loc[b], loc[d]});
+                free_slots.push_back(loc[b]);
+                loc[a] = loc[b] = -1;
+            } else {
+                stack.push_back(~d);
+                if (need[a] > need[b]) std::swap(a, b);
+                stack.push_back(a);
+                stack.push_back(b);
+            }
+        }
+        r0 = loc[0]; r1 = loc[1];
+        require((int)path.size() == g.E + 1 && r0 >= 0 && r1 >= 0 && r0 != r1, "invalid live root plan");
+    }
+};
+
+template<int S> inline void capture_leaf(Conditional<S>& dst, const Data<S>& data, int u, int start) {
+    for (int k = 0; k < K; ++k) {
+        uint32_t mask[LANES];
+        for (int l = 0; l < LANES; ++l) {
+            int j = start + k * LANES + l;
+            mask[l] = (j < data.p) ? data.get(u, j) : Data<S>::full;
+        }
+        for (int i = 0; i < S; ++i)
+            for (int l = 0; l < LANES; ++l) dst.f[i][k][l] = (double)((mask[l] >> i) & 1u);
+    }
+}
+
+// Bit-exact tip projection avoiding O(S^2) zero multiplications for singleton/gap-wildcard tip encodings.
+// Uses ascending-order row sum for wildcards (c >= S) matching Conditional::project(P, tip) bit-for-bit.
+template<int S> inline void leaf_transition(Conditional<S>& dst, const Mat<S>& P, const Data<S>& data, int u, int start) {
+    int code[TILE];
+    bool has_wild = false;
+    for (int h = 0; h < TILE; ++h) {
+        int j = start + h;
+        int c = (j < data.p) ? (int)data.obs[(size_t)u * data.p + j] : S;
+        code[h] = c;
+        has_wild |= (c >= S);
+    }
+    for (int i = 0; i < S; ++i) {
+        const double* row = &P[(size_t)i * S];
+        double wild_sum = 0.0;
+        if (has_wild) for (int j = 0; j < S; ++j) wild_sum += row[j];
+        for (int k = 0; k < K; ++k)
+            for (int l = 0; l < LANES; ++l) {
+                int c = code[k * LANES + l];
+                dst.f[i][k][l] = (c < S) ? row[c] : wild_sum;
+            }
+    }
+}
+
+// Single shared rate-mixture combiner used identically by both Pruner::inward() and Pruner::live_root().
+template<int S> inline double combine_root_rates(
+    array<Values, RATES>& post, const array<Values, RATES>& shift, const Data<S>& data, int start
+) {
+    double ll = 0.0;
+    for (int k = 0; k < K; ++k) {
+        for (int l = 0; l < LANES; ++l) {
+            int p_idx = start + k * LANES + l;
+            int w = (p_idx < data.p) ? data.weight[p_idx] : 0;
+            int mn = std::numeric_limits<int>::max();
+            for (int r = 0; r < RATES; ++r) {
+                if (post[r][k][l] > 0.0) {
+                    int sh = (int)shift[r][k][l];
+                    if (sh < mn) mn = sh;
+                }
+            }
+            if (mn == std::numeric_limits<int>::max()) {
+                for (int r = 0; r < RATES; ++r) post[r][k][l] = 0.0;
+                if (w > 0) ll += w * std::log(1e-300);
+                continue;
+            }
+            double sum = 0.0;
+            for (int r = 0; r < RATES; ++r) {
+                double pv = post[r][k][l];
+                int dsh = mn - (int)shift[r][k][l];
+                double tv = (pv > 0.0 && dsh >= -1074) ? std::ldexp(pv, dsh) : 0.0;
+                post[r][k][l] = tv;
+                sum += tv;
+            }
+            if (sum <= 0.0) {
+                for (int r = 0; r < RATES; ++r) post[r][k][l] = 0.0;
+                if (w > 0) ll += w * (std::log(1e-300) - mn * std::log(2.0));
+            } else {
+                if (w > 0) ll += w * (std::log(sum / RATES) - mn * std::log(2.0));
+                double inv_sum = (double)w / sum;
+                for (int r = 0; r < RATES; ++r) post[r][k][l] *= inv_sum;
+            }
+        }
+    }
+    return ll;
+}
+
 template<int S> struct Pruner {
     using State = Conditional<S>;
     using DM = Data<S>;
     const DM& data;
+    using RootRates = array<Values, RATES>;
+    struct RootData { RootRates post{}, shift{}; };
     Graph g;
+    LivePlan live_plan;
     vector<Mat<S>> P;
     vector<double> total;
     int calls = 0, forward_calls = 0;
@@ -414,6 +557,7 @@ template<int S> struct Pruner {
 
     void matrices(const Tree& t, const Model<S>& m) {
         g.reset(t);
+        live_plan = LivePlan(g);
         P.resize((size_t)g.E * RATES);
         #pragma omp parallel for schedule(static)
         for (int e = 0; e < g.E; ++e) {
@@ -478,6 +622,46 @@ template<int S> struct Pruner {
         }
     }
 
+    double live_root(const LivePlan& plan, State* loc, RootData& b, const Model<S>& m, int start) const {
+        for (int r = 0; r < RATES; ++r) {
+            b.shift[r] = {};
+            for (const auto& step : plan.path) {
+                int d = step.d, edge = d / 2, u = g.src[d];
+                State& dst = loc[step.store];
+                if (step.left < 0) {
+                    if (d == 0) { capture_leaf(dst, data, u, start); continue; }
+                    leaf_transition<S>(dst, P[(size_t)edge * RATES + r], data, u, start);
+                } else {
+                    State raw; raw.prod(loc[step.left], loc[step.right]);
+                    if (d == 0) { dst = raw; continue; }
+                    dst.project(P[(size_t)edge * RATES + r], raw);
+                }
+                dst.scale(&b.shift[r]);
+            }
+            b.post[r] = loc[plan.r1].dot(loc[plan.r0], m.pi);
+        }
+        return combine_root_rates(b.post, b.shift, data, start);
+    }
+
+    double roots(const Model<S>& model, vector<RootRates>* received = nullptr) const {
+        int tiles = (data.p + TILE - 1) / TILE;
+        vector<double> contributions(tiles, 0.0);
+        if (received) received->resize(tiles);
+        #pragma omp parallel
+        {
+            RootData b;
+            vector<State> slots(live_plan.slots);
+            #pragma omp for schedule(static)
+            for (int j = 0; j < tiles; ++j) {
+                contributions[j] = live_root(live_plan, slots.data(), b, model, TILE * j);
+                if (received) (*received)[j] = b.post;
+            }
+        }
+        double value = std::accumulate(contributions.begin(), contributions.end(), 0.0);
+        require(std::isfinite(value), "nonfinite root likelihood");
+        return value;
+    }
+
     double inward(Buffer& b, const Model<S>& m, int start) const {
         const int E = g.E;
         b.encode(data, start);
@@ -486,50 +670,19 @@ template<int S> struct Pruner {
             b.shift[r] = {};
             for (int j = 0; j < E; ++j) {
                 int d = g.order[j];
-                State tmp; const State& x = message(b, g, a, d, tmp);
-                a[d].project(P[(size_t)(d / 2) * RATES + r], x);
+                if (g.src[d] < g.n) {
+                    leaf_transition<S>(a[d], P[(size_t)(d / 2) * RATES + r], data, g.src[d], start);
+                } else {
+                    auto [ci, cj] = g.child[d];
+                    State tmp; tmp.prod(a[ci], a[cj]);
+                    a[d].project(P[(size_t)(d / 2) * RATES + r], tmp);
+                }
                 a[d].scale(&b.shift[r]);
             }
             State tmp; const State& y = message(b, g, a, 0, tmp);
             b.post[r] = a[1].dot(y, m.pi);
         }
-        double ll = 0.0;
-        for (int k = 0; k < K; ++k) {
-            for (int l = 0; l < LANES; ++l) {
-                int p_idx = start + k * LANES + l;
-                int w = (p_idx < data.p) ? data.weight[p_idx] : 0;
-                // compute mn strictly across LIVE positive rates (b.post[r] > 0), NEVER dead zero rates!
-                int mn = std::numeric_limits<int>::max();
-                for (int r = 0; r < RATES; ++r) {
-                    if (b.post[r][k][l] > 0.0) {
-                        int sh = (int)b.shift[r][k][l];
-                        if (sh < mn) mn = sh;
-                    }
-                }
-                if (mn == std::numeric_limits<int>::max()) {
-                    // All rates underflowed identically to zero (extreme degenerate case)
-                    for (int r = 0; r < RATES; ++r) b.post[r][k][l] = 0.0;
-                    if (w > 0) ll += w * std::log(1e-300);
-                    continue;
-                }
-                double sum = 0.0;
-                for (int r = 0; r < RATES; ++r) {
-                    double pv = b.post[r][k][l];
-                    int dsh = mn - (int)b.shift[r][k][l]; double tv = (pv > 0.0 && dsh >= -1074) ? std::ldexp(pv, dsh) : 0.0;
-                    b.post[r][k][l] = tv;
-                    sum += tv;
-                }
-                if (sum <= 0.0) {
-                    for (int r = 0; r < RATES; ++r) b.post[r][k][l] = 0.0;
-                    if (w > 0) ll += w * (std::log(1e-300) - mn * std::log(2.0));
-                } else {
-                    if (w > 0) ll += w * (std::log(sum / RATES) - mn * std::log(2.0));
-                    double inv_sum = (double)w / sum;
-                    for (int r = 0; r < RATES; ++r) b.post[r][k][l] *= inv_sum;
-                }
-            }
-        }
-        return ll;
+        return combine_root_rates(b.post, b.shift, data, start);
     }
 
     void outward(Buffer& b, const Model<S>& m) const {
@@ -572,17 +725,17 @@ template<int S> struct Pruner {
         bool grad = (stats != nullptr);
         ++calls; if (!grad) ++forward_calls;
         matrices(t, model);
-        if (grad) total.assign((size_t)g.E * RATES * S * S, 0.0);
+        if (!grad) return roots(model);
+        total.assign((size_t)g.E * RATES * S * S, 0.0);
         int np = (data.p + TILE - 1) / TILE;
         vector<double> L(np, 0.0);
-        // Chunked ordered reduction (blocks of 16 tiles) keeps 1-vs-8-thread byte-identity while slashing lock contention!
         // Thread-count-independent block size preserves exact 1t==8t associativity while keeping cores busy at P=200..3000.
         const int BLK = (np >= 128) ? 8 : ((np >= 32) ? 4 : 1);
         int nblk = (np + BLK - 1) / BLK;
         #pragma omp parallel
         {
-            Buffer w(g.n, g.E, grad);
-            vector<double> blk_cov(grad ? total.size() : 0, 0.0);
+            Buffer w(g.n, g.E, true);
+            vector<double> blk_cov(total.size(), 0.0);
             #pragma omp for schedule(static, 1) ordered
             for (int bi = 0; bi < nblk; ++bi) {
                 int c0 = bi * BLK, c1 = std::min(np, c0 + BLK);
@@ -590,6 +743,7 @@ template<int S> struct Pruner {
                 for (int ci = c0; ci < c1; ++ci) {
                     L[ci] = inward(w, model, ci * TILE);
                     if (grad) {
+                        std::fill(w.cov.begin(), w.cov.end(), 0.0);
                         outward(w, model);
                         for (size_t k = 0; k < blk_cov.size(); ++k) blk_cov[k] += w.cov[k];
                     }
@@ -841,7 +995,7 @@ template<int S> struct Quartets {
 
     explicit Quartets(Pruner<S>& q) : p(q), g(p.g), data(p.data) {}
 
-    // Process internal edges in chunks of B_E=128 so RAM is O(128 * P) instead of O(E * P)!
+    // Process internal edges in 32 MiB cache-budgeted chunks (128..2,048 edges) so RAM stays bounded at O(CHUNK * P).
     void collect(const Tree& t, const Model<S>& m) {
         p.matrices(t, m);
         edges.clear();
@@ -854,7 +1008,7 @@ template<int S> struct Quartets {
         for (int i = 0; i < S; ++i) nu = std::max(nu, -m.Q[i * S + i]);
         double bound = std::nextafter(1.0 / std::max(1e-30, nu * m.rate.back()), 0.0);
 
-        constexpr int CHUNK = 128;
+        const int CHUNK = std::clamp((int)((32ULL << 20) / std::max((size_t)1, (size_t)3 * (size_t)width * sizeof(double))), 128, 2048);
         vector<double> slopes;
         for (int e0 = 0; e0 < (int)edges.size(); e0 += CHUNK) {
             int ec = std::min(CHUNK, (int)edges.size() - e0);
@@ -1204,7 +1358,7 @@ template<int S> int five_branch_nni_polish(Pruner<S>& p, Tree& t, const Model<S>
 }
 
 // =================================================================================================
-// I4: Bit-Parallel Fitch + Rate-Stratified Pareto Nomination (with overflow guards & O(N log N) horizon)
+// I4: Bit-Parallel Fitch + Rate-Stratified Pareto Nomination (with overflow guards & bounded-depth horizon)
 // =================================================================================================
 struct Move {
     int d = -1, z = -1, depth = 0, gain = 0;
@@ -1281,7 +1435,7 @@ template<int S> struct Fitch {
         Arena(int n0, int w) : buf((size_t)(n0 + 1) * w) { stack.reserve(n0 + 1); }
     };
 
-    // max_dep = 0 means unbounded; positive max_dep bounds traversal depth cleanly for sublinear large-N scaling!
+    // max_dep = 0 means unbounded; positive max_dep bounds traversal depth cleanly at large N.
     template<class F> void scan(int d, Arena& mem, F&& emit, int max_dep = 0) const {
         auto [a1, b1] = g.child[d ^ 1];
         const Word* x = msg[d];
@@ -1396,7 +1550,7 @@ template<int S> vector<Move> nominate_rate(const Tree& t, Fitch<S>& f, const Mod
     vector<vector<Move>> lists(2 * g.E);
     Masks groups = modal_rates(m, p, f);
     double F = 1.0; for (double a : m.pi) F -= a * a;
-    // Sublinear horizon at large N (2.5 * log2(N) -> unbounded on N<=512, O(log N) depth at N=10,000 -> O(N log N)!)
+    // Logarithmic-depth horizon at large N (2.5 * log2(N) -> unbounded on N<=512, bounded traversal depth at large N).
     int max_dep = (g.n <= 512) ? 0 : std::max(12, (int)std::ceil(2.5 * std::log2((double)g.n)));
     #pragma omp parallel
     {
@@ -1821,12 +1975,9 @@ void run_pathml_tree(
     double ll = fisher_fit(pruner, T, mod, std::max(0.5, 0.25 * std::log((double)data.m)));
     // Pure self-stopping 2-phase search (ZERO arbitrary outer/inner round caps!):
     //   Phase 0 (BIC-significant topology moves): continues NNI & SPR as long as applied batch gain exceeds
-    //     the 1-branch BIC information threshold 0.5 * log(m) per move -> lets 2,500-taxon real trees
-    //     converge completely (100+ NNI/SPR rounds if needed!) while halting flat-star noise immediately!
+    //     the 1-branch BIC information threshold 0.5 * log(m) per move so large structured trees converge
+    //     without stalling on flat structureless alignments.
     //   Phase 1 (exact ML polish): tightens remaining moves down to numerical resolution (plus 5-branch NNI polish).
-    // Phase 0 (unbounded self-stopping BIC topology search, ZERO round caps):
-    // Continues NNI and SPR as long as batch gain exceeds 1-branch BIC 0.5 * log(m) per applied move,
-    // letting large real trees (e.g. SILVA 2,500) converge completely while halting flat stars immediately!
     const double step_unit = 0.5 * std::log((double)std::max(2, data.m)); // 1-branch BIC gain threshold
     const double coarse_tol = std::max(0.5, 0.5 * step_unit);
     while (true) {
@@ -1881,48 +2032,623 @@ void run_pathml_tree(
 // Exact 5-branch quartet optimization + OpenMP Vose-Alias multinomial RELL max-minus-min support!
 // Eliminates the 1-branch-vs-5-branch flanking-branch asymmetry on searched ML trees (matching or beating
 // 5-branch quartet RELL calibration on N=160/256 i.i.d. DNA stars with zero heuristics or magic cutoffs!).
+// Single named threshold for exact alias multinomial vs Poisson/normal RELL draw.
+static constexpr int RELL_EXACT_MULTINOMIAL_CAP = 65536;
+
+inline int pml_max_threads() {
+#ifdef _OPENMP
+    return std::max(1, omp_get_max_threads());
+#else
+    return 1;
+#endif
+}
+
+inline int pml_thread_num() {
+#ifdef _OPENMP
+    return omp_get_thread_num();
+#else
+    return 0;
+#endif
+}
+
+inline size_t checked_mul_sz(size_t n, size_t m) {
+    require(!m || n <= std::numeric_limits<size_t>::max() / m, "support allocation overflow");
+    return n * m;
+}
+
+// Two-port O(log N)-stack traversal rooted at tip 0 (does NOT alter edge-0 posterior root).
+struct PortPlan {
+    struct Node {
+        int down, slot;
+        array<int, 2> kid;
+        array<int, 2> first, dest;
+    };
+    int root = -1, extent = 0;
+    vector<int> rise;
+    vector<Node> visit;
+    PortPlan(const Graph& g, const vector<int>& internal) {
+        const int n = g.n;
+        vector<int> base(g.E, -1);
+        for (int j = 0; j < (int)internal.size(); ++j) {
+            int e = internal[j];
+            require(base.at(e) < 0, "repeated interior edge");
+            base[e] = 2 * j;
+        }
+        for (int d = 0; d < 2 * g.E; ++d) if (g.src[d] == 0) root = d;
+        require(root >= 0 && g.src[root ^ 1] >= n, "invalid port root");
+        vector<int> mass(g.E, 0), free_s;
+        rise.reserve(g.E);
+        rise.push_back(root ^ 1);
+        for (size_t j = 0; j < rise.size(); ++j) {
+            int p = rise[j];
+            if (g.src[p] < n) continue;
+            for (int u : g.child[p]) rise.push_back(u);
+            require(rise.size() <= (size_t)g.E, "cycle in tree");
+        }
+        require(rise.size() == (size_t)g.E, "disconnected tree");
+        std::reverse(rise.begin(), rise.end());
+        for (int d : rise) {
+            int e = d / 2;
+            require(!mass[e], "duplicate edge");
+            if (g.src[d] < n) mass[e] = 1;
+            else { auto [a, b] = g.child[d]; mass[e] = mass[a / 2] + mass[b / 2]; }
+        }
+        require(mass[root / 2] == n - 1, "wrong subtree mass");
+        rise.pop_back();
+        auto alloc_s = [&]() {
+            if (free_s.empty()) return extent++;
+            int z = free_s.back(); free_s.pop_back(); return z;
+        };
+        vector<array<int, 2>> st;
+        st.push_back({root, alloc_s()});
+        int total = 0;
+        while (!st.empty()) {
+            auto [inc, slot] = st.back(); st.pop_back();
+            Node op{inc, slot, g.child[inc ^ 1], {-1, -1}, {-1, -1}};
+            int first = (mass[op.kid[0] / 2] >= mass[op.kid[1] / 2]) ? 0 : 1;
+            for (int j : {first, 1 - first}) {
+                int d = op.kid[j];
+                if (g.src[d] < n) continue;
+                int link = base[d / 2];
+                require(link >= 0, "missing interior link");
+                base[d / 2] = -1;
+                op.first[j] = link;
+                op.dest[j] = alloc_s();
+                st.push_back({d ^ 1, op.dest[j]});
+                ++total;
+            }
+            visit.push_back(op);
+            free_s.push_back(slot);
+        }
+        require(total == (int)internal.size() && (int)visit.size() == n - 2 && (int)free_s.size() == extent, "invalid port plan");
+        require(extent <= (int)std::bit_width((unsigned)(n - 1)) + 1, "port stack overflow");
+    }
+};
+
+template<int S> struct PortRows {
+    using State = Conditional<S>;
+    struct Message { State raw, after; };
+    vector<State> inward;
+    vector<Message> away;
+    explicit PortRows(int e, int slots) : inward(e), away(slots) {}
+    void prepare(const PortPlan& path, const Pruner<S>& p, int pos, int r) {
+        const Graph& g = p.g;
+        for (int d : path.rise) {
+            int e = d / 2; State& y = inward[e];
+            const auto& step = p.P[(size_t)e * RATES + r];
+            if (g.src[d] < g.n) leaf_transition<S>(y, step, p.data, g.src[d], pos);
+            else { auto [a, b] = g.child[d]; State x; x.prod(inward[a / 2], inward[b / 2]); y.project(step, x); }
+            y.scale(nullptr);
+        }
+        auto& top = away[0];
+        capture_leaf(top.raw, p.data, 0, pos);
+        top.after.project(p.P[(size_t)(path.root / 2) * RATES + r], top.raw);
+        top.after.scale(nullptr);
+    }
+    const State& projected(const PortPlan::Node& v, int d) const {
+        return (d == v.down) ? away[v.slot].after : inward[d / 2];
+    }
+    void before(State& x, const Pruner<S>& p, const PortPlan::Node& v, int d, int pos) const {
+        const Graph& g = p.g;
+        if (d == v.down) x = away[v.slot].raw;
+        else if (g.src[d] < g.n) capture_leaf(x, p.data, g.src[d], pos);
+        else { auto [a, b] = g.child[d]; x.prod(inward[a / 2], inward[b / 2]); }
+    }
+    void descend(const Pruner<S>& p, const PortPlan::Node& v, int child, int r) {
+        int back = v.kid[child] ^ 1;
+        auto& z = away[v.dest[child]];
+        auto [a, b] = p.g.child[back];
+        z.raw.prod(projected(v, a), projected(v, b));
+        z.after.project(p.P[(size_t)(back / 2) * RATES + r], z.raw);
+        z.after.scale(nullptr);
+    }
+};
+
+// Shared exact 4-arm-cut reachable equilibrium face helper (r > 0 exact 1*pi^T, r == 0 exact posterior).
+template<int S> inline void accumulate_eq4_face(
+    array<Values, 4>& eq_tot, int r,
+    const Conditional<S>& sa, const Conditional<S>& sb, const Conditional<S>& sc, const Conditional<S>& sd,
+    const Conditional<S>& A, const Conditional<S>& R, const Mat<S>& Pe,
+    const Values& weight, const Values& post_r, const Model<S>& m
+) {
+    if (m.rate[r] > 0.0) {
+        Conditional<S> L; L.project(Pe, A);
+        const Conditional<S>* arms[4] = {&sa, &sb, &sc, &sd};
+        Values rest[4] = {sb.dot(R, m.pi), sa.dot(R, m.pi), sd.dot(L, m.pi), sc.dot(L, m.pi)};
+        for (int u = 0; u < 4; ++u) {
+            const Conditional<S>& au = *arms[u];
+            for (int j0 = 0; j0 < K; ++j0) {
+                V su{};
+                for (int st = 0; st < S; ++st) su += m.pi[st] * au.f[st][j0];
+                for (int l = 0; l < LANES; ++l) {
+                    double wl = weight[j0][l], pr = post_r[j0][l], rv = rest[u][j0][l];
+                    if (wl > 0.0 && pr > 0.0 && su[l] > 0.0 && rv > 0.0)
+                        eq_tot[u][j0][l] += pr * ((su[l] / wl) * rv);
+                }
+            }
+        }
+    } else {
+        for (int u = 0; u < 4; ++u)
+            for (int j0 = 0; j0 < K; ++j0)
+                for (int l = 0; l < LANES; ++l)
+                    if (post_r[j0][l] > 0.0) eq_tot[u][j0][l] += post_r[j0][l];
+    }
+}
+
+template<int S> inline void accumulate_eq1_face(
+    Values& eq_tot, int u_pick, int r,
+    const Conditional<S>& sa, const Conditional<S>& sb, const Conditional<S>& sc, const Conditional<S>& sd,
+    const Conditional<S>& A, const Conditional<S>& R, const Mat<S>& Pe,
+    const Values& weight, const Values& post_r, const Model<S>& m
+) {
+    if (m.rate[r] > 0.0) {
+        const Conditional<S>* arms[4] = {&sa, &sb, &sc, &sd};
+        Values rest;
+        if (u_pick < 2) {
+            rest = (u_pick == 0) ? sb.dot(R, m.pi) : sa.dot(R, m.pi);
+        } else {
+            Conditional<S> L; L.project(Pe, A);
+            rest = (u_pick == 2) ? sd.dot(L, m.pi) : sc.dot(L, m.pi);
+        }
+        const Conditional<S>& au = *arms[u_pick];
+        for (int j0 = 0; j0 < K; ++j0) {
+            V su{};
+            for (int st = 0; st < S; ++st) su += m.pi[st] * au.f[st][j0];
+            for (int l = 0; l < LANES; ++l) {
+                double wl = weight[j0][l], pr = post_r[j0][l], rv = rest[j0][l];
+                if (wl > 0.0 && pr > 0.0 && su[l] > 0.0 && rv > 0.0)
+                    eq_tot[j0][l] += pr * ((su[l] / wl) * rv);
+            }
+        }
+    } else {
+        for (int j0 = 0; j0 < K; ++j0)
+            for (int l = 0; l < LANES; ++l)
+                if (post_r[j0][l] > 0.0) eq_tot[j0][l] += post_r[j0][l];
+    }
+}
+
+template<int S> struct WaveTile {
+    using State = Conditional<S>;
+    using Four = array<Mat<S>, 5>;
+    using Posterior = typename Pruner<S>::RootRates;
+    struct Mass { array<Values, 5> grad{}; Values total{}; };
+    PortRows<S> work;
+    vector<Mass> block;
+    WaveTile(const Pruner<S>& p, const PortPlan& layout, int count) : work(p.g.E, layout.extent), block(count) {}
+    static void rescale(State& raw, const State& proj, const Model<S>& m) {
+        for (int k = 0; k < K; ++k) {
+            V x{}, y{}, r{};
+            for (int s = 0; s < S; ++s) { x += m.pi[s] * raw.f[s][k]; y += m.pi[s] * proj.f[s][k]; }
+            for (int l = 0; l < LANES; ++l) r[l] = (x[l] > 0.0) ? (y[l] / x[l]) : 1.0;
+            for (int s = 0; s < S; ++s) raw.f[s][k] *= r;
+        }
+    }
+    template<bool optimize>
+    static void score(Mass& cell, int r, const array<const State*, 4>& raw, size_t at,
+                      const Values& w, const Four& X, const Model<S>& m) {
+        State arm[4], A, B, L, R;
+        for (int u = 0; u < 4; ++u) arm[u].project(X[u], raw[u][at]);
+        A.prod(arm[0], arm[1]); B.prod(arm[2], arm[3]); R.project(X[4], B);
+        Values v = A.dot(R, m.pi), weight;
+        for (int k = 0; k < K; ++k) { cell.total[k] += w[k] * v[k]; weight[k] = m.rate[r] * w[k]; }
+        if constexpr (optimize) {
+            State tmp, parm; L.project(X[4], A);
+            tmp.project(m.Q, R); v = A.dot(tmp, m.pi);
+            for (int k = 0; k < K; ++k) cell.grad[4][k] += weight[k] * v[k];
+            for (int u = 0; u < 4; ++u) {
+                tmp.project(m.Q, arm[u]); parm.prod(arm[u ^ 1], u < 2 ? R : L);
+                v = tmp.dot(parm, m.pi);
+                for (int k = 0; k < K; ++k) cell.grad[u][k] += weight[k] * v[k];
+            }
+        }
+    }
+    template<bool optimize>
+    void apply(const PortPlan& plan, const Pruner<S>& p, const Model<S>& m,
+               const vector<int>& active, const vector<array<Four, RATES>>& t,
+               const Posterior& posterior, int pos, int r,
+               int e_base, int e_count,
+               array<Values, 4>* eq4_slot = nullptr,
+               const int* eq_pick_u = nullptr, Values* eq1_slot = nullptr) {
+        const auto& g = p.g;
+        work.prepare(plan, p, pos, r);
+        for (const auto& v : plan.visit) for (int u = 0; u < 2; ++u) {
+            int k = v.first[u];
+            if (k < 0) continue;
+            work.descend(p, v, u, r);
+            int g_edge_idx = k / 2;
+            int loc_e = g_edge_idx - e_base;
+            bool in_chunk = (loc_e >= 0 && loc_e < e_count);
+            int x = in_chunk ? active[2 * loc_e] : -1;
+            int y = in_chunk ? active[2 * loc_e + 1] : -1;
+            bool want_eq4 = (in_chunk && eq4_slot != nullptr);
+            bool want_eq1 = (in_chunk && eq1_slot != nullptr && eq_pick_u != nullptr && eq_pick_u[loc_e] >= 0);
+            if (x < 0 && y < 0 && !want_eq4 && !want_eq1) continue;
+            int e = v.kid[u] / 2;
+            auto [a, b] = g.child[2 * e]; auto [c, d] = g.child[2 * e + 1];
+            auto state = [&](int h) -> const State& { return work.projected(v, h); };
+            State A, B, R;
+            A.prod(state(a), state(b)); B.prod(state(c), state(d));
+            const Mat<S>& Pe = p.P[(size_t)e * RATES + r];
+            R.project(Pe, B);
+            Values weight = A.dot(R, m.pi);
+            if (want_eq4) {
+                if (r == 0) eq4_slot[loc_e] = {};
+                accumulate_eq4_face(eq4_slot[loc_e], r, state(a), state(b), state(c), state(d), A, R, Pe, weight, posterior[r], m);
+            }
+            if (want_eq1) {
+                if (r == 0) eq1_slot[loc_e] = {};
+                accumulate_eq1_face(eq1_slot[loc_e], eq_pick_u[loc_e], r, state(a), state(b), state(c), state(d), A, R, Pe, weight, posterior[r], m);
+            }
+            if (x < 0 && y < 0) continue;
+            Values w;
+            for (int j = 0; j < K; ++j)
+                for (int l = 0; l < LANES; ++l) {
+                    double z = weight[j][l], pr = posterior[r][j][l];
+                    w[j][l] = (z > 0.0 && pr > 0.0) ? (pr / z) : 0.0;
+                }
+            State arm[4];
+            int j = 0;
+            for (int h : {a, b, c, d}) { work.before(arm[j], p, v, h, pos); rescale(arm[j], state(h), m); ++j; }
+            array<const State*, 4> raw = {arm, arm + 1, arm + 2, arm + 3};
+            auto upd = [&](int i, int other) {
+                if (i < 0) return;
+                std::swap(raw[1], raw[other]);
+                if (r == 0) block[i] = {};
+                score<optimize>(block[i], r, raw, 0, w, t[i][r], m);
+                std::swap(raw[1], raw[other]);
+            };
+            upd(x, 2); upd(y, 3);
+        }
+    }
+    template<bool optimize>
+    static Info<5> complete(const Mass& t, const Data<S>& data, int pos, double* output) {
+        Info<5> a;
+        for (int k = 0; k < K; ++k) {
+            V wt{}, density = t.total[k];
+            for (int l = 0; l < LANES; ++l) {
+                int id = pos + k * LANES + l;
+                if (id >= data.p) { density[l] = 1.0; continue; }
+                double w = wt[l] = data.weight[id], v = density[l];
+                if (v <= 0.0) { a.ll = -INFINITY; return a; }
+                double d = std::log(v / w);
+                if (output) output[k * LANES + l] = d;
+                a.ll += w * d;
+            }
+            if constexpr (optimize) {
+                V y[5];
+                for (int u = 0; u < 5; ++u) {
+                    y[u] = t.grad[u][k] / density;
+                    V f = wt * y[u]; a.g[u] += hsum(f);
+                    for (int v = 0; v <= u; ++v) a.h[u][v] += hsum(f * y[v]);
+                }
+            }
+        }
+        return a;
+    }
+};
+
+// Connected edge-sector decomposition; supports budget-driven order growth so small trees form 1 group (0 border pass!).
+struct SectorPlan {
+    struct Step { int d, i, f, g, port; };
+    struct Block {
+        vector<int> index;
+        vector<Step> sweep;
+        vector<array<int, 4>> arms;
+    };
+    int order = 0, split = 0, maximum = 0, fringe = 0, used = 0;
+    vector<int> port;
+    vector<Block> blocks;
+    static int choose_min_mem(int q) {
+        require(q > 0, "no edges to distribute");
+        int x = 1;
+        while (2LL * x * (x + 1) < q) ++x;
+        return x;
+    }
+    explicit SectorPlan(const Graph& g, const PortPlan& path, const vector<int>& internal, int target_order = 0) {
+        const int n = g.n, I = (int)internal.size();
+        require(I == n - 3, "expected binary tree");
+        order = (target_order > 0) ? std::min(I, target_order) : choose_min_mem(I);
+        int top = g.src[path.root ^ 1];
+        vector<int> mass(g.E, 0), closed(g.E, 0), owner(g.V_cnt, -1), piece(g.E, -1);
+        if (order < I) {
+            for (int d : path.rise) if (g.src[d] >= n) {
+                auto [a, b] = g.child[d];
+                int k = 1 + mass[a / 2] + mass[b / 2];
+                if (k >= order) closed[d / 2] = 1;
+                else mass[d / 2] = k;
+            }
+        }
+        owner[top] = 0;
+        blocks.resize(1);
+        for (auto it = path.rise.rbegin(); it != path.rise.rend(); ++it) {
+            int d = *it, x = g.src[d], y = g.src[d ^ 1];
+            if (x < n) continue;
+            int a = owner[y];
+            require(a >= 0 && owner[x] < 0, "bad edge order");
+            if (closed[d / 2]) { a = (int)blocks.size(); blocks.emplace_back(); }
+            owner[x] = a; piece[d / 2] = a;
+        }
+        for (int i = 0; i < I; ++i) {
+            int e = internal[i];
+            require(piece[e] >= 0, "edge not assigned");
+            blocks[piece[e]].index.push_back(i);
+            piece[e] = -1;
+        }
+        vector<array<int, 3>> into(g.V_cnt);
+        vector<int> degree(g.V_cnt, 0), previous(g.V_cnt, -1), overlap(g.V_cnt, 0);
+        for (int d = 0; d < 2 * g.E; ++d) {
+            int u = g.src[d ^ 1];
+            if (u < n) continue;
+            require(degree[u] < 3, "nonbinary vertex");
+            into[u][degree[u]++] = d;
+        }
+        vector<vector<int>> vertices(blocks.size());
+        int sum = 0, shared = 0;
+        for (int j = 0; j < (int)blocks.size(); ++j) {
+            auto& b = blocks[j]; int k = (int)b.index.size();
+            if (j == 0 && k == 0) continue;
+            maximum = std::max(maximum, k);
+            sum += k;
+            for (int i : b.index) {
+                int d = 2 * internal[i];
+                for (int u : {g.src[d], g.src[d + 1]}) if (previous[u] != j) {
+                    require(u >= n && degree[u] == 3, "missing arms");
+                    vertices[j].push_back(u);
+                    shared += (int)(previous[u] >= 0);
+                    previous[u] = j; ++overlap[u];
+                }
+            }
+            require((int)vertices[j].size() == k + 1, "disconnected edge group");
+        }
+        port.assign(2 * g.E, -1);
+        for (int u = n; u < g.V_cnt; ++u) {
+            require(1 <= overlap[u] && overlap[u] <= 3, "interface multiplicity");
+            if (overlap[u] > 1) {
+                ++split;
+                for (int d : into[u]) if (g.src[d] >= n) port[d] = used++;
+            }
+        }
+        require(sum == I && shared == (int)blocks.size() - 1 - (int)blocks[0].index.empty(), "separator bound");
+        vector<int> loc(2 * g.E, -1), rank(2 * g.E, -1);
+        for (int j = 0; j < 2 * g.E; ++j) rank[g.order[j]] = j;
+        for (size_t j = 0; j < blocks.size(); ++j) {
+            auto& b = blocks[j]; auto& v = vertices[j];
+            if (v.empty()) continue;
+            b.sweep.reserve(3 * v.size());
+            b.arms.reserve(b.index.size());
+            for (int u : v) for (int d : into[u]) {
+                int i = (int)b.sweep.size();
+                require(loc[d] < 0, "repeated slot");
+                loc[d] = i;
+                b.sweep.push_back({d, i, -1, -1, port[d]});
+            }
+            for (auto& op : b.sweep) {
+                int d = op.d;
+                if (g.src[d] >= n && op.port < 0) {
+                    auto [a, c] = g.child[d];
+                    op.f = loc[a]; op.g = loc[c];
+                    require(op.f >= 0 && op.g >= 0 && rank[a] < rank[d] && rank[c] < rank[d], "missing internal dependency");
+                }
+            }
+            std::sort(b.sweep.begin(), b.sweep.end(), [&](const Step& a, const Step& b) { return rank[a.d] < rank[b.d]; });
+            for (int i : b.index) {
+                int e = internal[i];
+                auto [a, c] = g.child[2 * e]; auto [f, h] = g.child[2 * e + 1];
+                array<int, 4> arms = {loc[a], loc[c], loc[f], loc[h]};
+                for (int a0 : arms) require(a0 >= 0, "missing directed halo");
+                b.arms.push_back(arms);
+            }
+            for (auto& op : b.sweep) loc[op.d] = -1;
+        }
+        if (blocks.front().index.empty()) blocks.erase(blocks.begin());
+        fringe = 3 * (maximum + 1);
+    }
+};
+
+struct VoteCounts {
+    using Table = std::variant<vector<uint8_t>, vector<uint16_t>, vector<float>>;
+    Table columns;
+    int draws, capacity, lanes;
+    vector<uint64_t> state;
+    vector<float> filling;
+    VoteCounts(int rows, int cols, int workers, int bytes, uint64_t seed)
+        : draws(rows), capacity(cols), lanes(workers), state(rows), filling(checked_mul_sz(workers, cols)) {
+        size_t n = checked_mul_sz(rows, cols);
+        if (bytes == (int)sizeof(uint8_t)) columns.emplace<0>(n);
+        else if (bytes == (int)sizeof(uint16_t)) columns.emplace<1>(n);
+        else columns.emplace<2>(n);
+        for (int b = 0; b < rows; ++b) state[b] = seed ^ ((uint64_t)(b + 1) * 0xD1B54A32D192ED03ULL);
+    }
+    // Caller must validate width > 0 && width <= capacity BEFORE entering omp parallel!
+    template<class Fill> void load_omp(int width, Fill&& fill) {
+        std::visit([&](auto& counts) {
+            using Value = typename std::decay_t<decltype(counts)>::value_type;
+            float* row = filling.data() + (size_t)pml_thread_num() * capacity;
+            #pragma omp for schedule(static)
+            for (int b = 0; b < draws; ++b) {
+                fill(row, state[b]);
+                for (int c = 0; c < width; ++c) counts[(size_t)c * draws + b] = (Value)row[c];
+            }
+        }, columns);
+    }
+    void add(int start, int size, const double* a, const double* b, double m1, double m2, double* sums) const {
+        std::visit([&](const auto& counts) {
+            const auto* line = counts.data() + (size_t)start * draws;
+            double* s1 = sums; double* s2 = s1 + draws;
+            for (int j = 0; j < size; ++j, line += draws) {
+                double x = a[j] - m1, y = b[j] - m2;
+                #pragma omp simd
+                for (int i = 0; i < draws; ++i) {
+                    double w = (double)line[i];
+                    s1[i] += w * x; s2[i] += w * y;
+                }
+            }
+        }, columns);
+    }
+};
+
+template<int S> struct SectorSweep {
+    using State = Conditional<S>;
+    using Kernel = WaveTile<S>;
+    using Block = SectorPlan::Block;
+    using Pr = Pruner<S>;
+    using Posterior = typename Pr::RootRates;
+    const SectorPlan& shape;
+    int nt;
+    size_t width;
+    vector<State> border, arm;
+    vector<Values> ratio;
+    vector<array<Values, 4>> eq4;
+    SectorSweep(const SectorPlan& c, const PortPlan& post, const Pr& p)
+        : shape(c), nt((p.data.p + TILE - 1) / TILE), width((size_t)nt * RATES),
+          border(checked_mul_sz(c.used, width)) {
+        if (c.used) {
+            int workers = std::min(nt, pml_max_threads()); (void)workers;
+            #pragma omp parallel num_threads(workers)
+            {
+                PortRows<S> rows(p.g.E, post.extent);
+                #pragma omp for schedule(static)
+                for (int j = 0; j < nt; ++j) {
+                    int pos = j * TILE;
+                    for (int r = 0; r < RATES; ++r) {
+                        size_t offset = (size_t)j * RATES + r;
+                        rows.prepare(post, p, pos, r);
+                        for (const auto& v : post.visit) {
+                            for (int d : {v.down, v.kid[0], v.kid[1]}) {
+                                int k = shape.port[d];
+                                if (k >= 0) rows.before(border[(size_t)k * width + offset], p, v, d, pos);
+                            }
+                            for (int i = 0; i < 2; ++i) if (v.first[i] >= 0) rows.descend(p, v, i, r);
+                        }
+                    }
+                }
+            }
+        }
+        arm.resize(checked_mul_sz(c.fringe, width));
+        ratio.resize(checked_mul_sz(c.maximum, width));
+        eq4.resize(checked_mul_sz(c.maximum, nt));
+    }
+    void make_tile(const Block& block, const Pr& p, const Model<S>& m, const vector<int>& internal,
+                   const vector<Posterior>& posterior, State* after, int tile) {
+        for (int j = 0; j < (int)block.index.size(); ++j) eq4[(size_t)j * nt + tile] = {};
+        for (int r = 0; r < RATES; ++r) {
+            size_t offset = (size_t)tile * RATES + r;
+            for (const auto& op : block.sweep) {
+                int d = op.d;
+                State& x = arm[(size_t)op.i * width + offset];
+                State& y = after[op.i];
+                if (op.port >= 0) x = border[(size_t)op.port * width + offset];
+                else if (op.f >= 0) x.prod(after[op.f], after[op.g]);
+                else capture_leaf(x, p.data, p.g.src[d], tile * TILE);
+                y.project(p.P[(size_t)(d / 2) * RATES + r], x);
+                y.scale(nullptr);
+                Kernel::rescale(x, y, m);
+            }
+            for (int j = 0; j < (int)block.index.size(); ++j) {
+                auto [a, b, c, d] = block.arms[j];
+                int e = internal[block.index[j]];
+                State A, B, R;
+                A.prod(after[a], after[b]); B.prod(after[c], after[d]);
+                const Mat<S>& Pe = p.P[(size_t)e * RATES + r];
+                R.project(Pe, B);
+                Values weight = A.dot(R, m.pi);
+                Values& w = ratio[(size_t)j * width + offset];
+                for (int k = 0; k < K; ++k)
+                    for (int l = 0; l < LANES; ++l) {
+                        double z = weight[k][l], v = posterior[tile][r][k][l];
+                        w[k][l] = (z > 0.0 && v > 0.0) ? (v / z) : 0.0;
+                    }
+                accumulate_eq4_face(eq4[(size_t)j * nt + tile], r, after[a], after[b], after[c], after[d], A, R, Pe, weight, posterior[tile][r], m);
+            }
+        }
+    }
+    using P5 = array<typename Kernel::Four, RATES>;
+    Info<5> evaluate(const Block& block, int local, const FourFit& job, const Pr& p,
+                     const Model<S>& m, double* trial) const {
+        array<const State*, 4> data;
+        for (int z = 0; z < 4; ++z) data[z] = arm.data() + (size_t)block.arms[local][z] * width;
+        std::swap(data[1], data[job.which + 1]);
+        const Values* w = ratio.data() + (size_t)local * width;
+        P5 X;
+        for (int r = 0; r < RATES; ++r)
+            for (int u = 0; u < 5; ++u)
+                m.eig.template transition_P_fixed<S>(m.rate[r] * job.next[u], X[r][u].data());
+        Info<5> sum;
+        for (int j = 0; j < nt; ++j) {
+            typename Kernel::Mass tile;
+            for (int r = 0; r < RATES; ++r) {
+                size_t a = (size_t)j * RATES + r;
+                Kernel::template score<true>(tile, r, data, a, w[a], X[r], m);
+            }
+            sum.add(Kernel::template complete<true>(tile, p.data, j * TILE, trial + (size_t)j * TILE));
+        }
+        return sum;
+    }
+};
+
 template<int S>
 double compute_5branch_rell_supports(Pruner<S>& p, Tree& t, const Model<S>& m) {
     const auto& g = p.g;
     const auto& data = p.data;
     p.matrices(t, m);
-    double ll0 = p.eval(t, m);
+    vector<typename Pruner<S>::RootRates> posterior;
+    double ll0 = p.roots(m, &posterior);
     double tol = std::max(1e-4, 1e-7 * std::abs(ll0));
     vector<int> internal;
     vector<FourFit> jobs;
     for (int e = 0; e < g.E; ++e) {
         t.edges[e].support = 1.0;
-        if (g.src[2 * e] >= g.n && g.src[2 * e + 1] >= g.n) {
-            internal.push_back(e);
-            for (int z = 1; z <= 2; ++z) jobs.emplace_back(g, t, (int)jobs.size(), e, z);
-        }
+        if (g.src[2 * e] < g.n || g.src[2 * e + 1] < g.n) continue;
+        internal.push_back(e);
+        for (int which = 1; which <= 2; ++which)
+            jobs.emplace_back(g, t, (int)jobs.size(), e, which);
     }
     if (internal.empty()) return 1.0;
 
-    // 1. Pre-draw deterministic canonical Vose-Alias multinomial RELL weights (identical to cladon_phylo_core.hpp!)
+    static constexpr int B_RELL = 1112;
     const int P = data.p;
-    double M_eff_d = 0.0;
-    for (int c = 0; c < P; ++c) M_eff_d += (double)data.weight[c];
-    const int M_eff = std::max(1, (int)std::llround(M_eff_d));
-    const int B_RELL = 1112;
+    const int I = (int)internal.size();
+    int64_t M_eff_64 = 0;
+    for (int c = 0; c < P; ++c) M_eff_64 += data.weight[c];
+    const int M_eff = (int)std::min<int64_t>(M_eff_64, std::numeric_limits<int>::max());
+    const double M_eff_d = (double)std::max(1, M_eff);
     uint64_t seed_base = 0x9E3779B97F4A7C15ULL;
     if (const char* s_env = std::getenv("CLADON_SUPPORT_SEED")) {
         seed_base ^= std::strtoull(s_env, nullptr, 10) * 0xBF58476D1CE4E5B9ULL;
     }
-    auto splitmix64 = [](uint64_t& st) -> uint64_t {
-        uint64_t z = (st += 0x9E3779B97F4A7C15ULL);
+    auto splitmix64 = [](uint64_t& x) -> uint64_t {
+        uint64_t z = (x += 0x9E3779B97F4A7C15ULL);
         z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
         z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
         return z ^ (z >> 31);
     };
-    vector<double> prob(P);
-    for (int c = 0; c < P; ++c) prob[c] = (double)data.weight[c] / M_eff_d;
-    vector<double> alias_q(P, 0.0);
-    vector<int> alias_k(P, 0);
+
+    vector<double> alias_q(P); vector<int> alias_k(P);
     vector<int> small_q, large_q;
     small_q.reserve(P); large_q.reserve(P);
     for (int c = 0; c < P; ++c) {
-        alias_q[c] = prob[c] * (double)P;
+        alias_q[c] = ((double)data.weight[c] / M_eff_d) * (double)P;
+        alias_k[c] = c;
         if (alias_q[c] < 1.0) small_q.push_back(c); else large_q.push_back(c);
     }
     while (!small_q.empty() && !large_q.empty()) {
@@ -1935,234 +2661,452 @@ double compute_5branch_rell_supports(Pruner<S>& p, Tree& t, const Model<S>& m) {
     for (int c : large_q) alias_q[c] = 1.0;
     for (int c : small_q) alias_q[c] = 1.0;
 
-    vector<float> boot_w((size_t)B_RELL * (size_t)P, 0.0f);
-    #pragma omp parallel for schedule(static)
-    for (int b = 0; b < B_RELL; ++b) {
-        uint64_t st = seed_base ^ ((uint64_t)(b + 1) * 0xD1B54A32D192ED03ULL);
-        float* bw = boot_w.data() + (size_t)b * P;
-        if (M_eff <= 65536) {
-            for (int m_i = 0; m_i < M_eff; ++m_i) {
-                uint64_t r1 = splitmix64(st);
-                int c = (int)(r1 % (uint64_t)P);
-                double u = (double)(splitmix64(st) >> 11) * (1.0 / 9007199254740992.0);
-                int pick = (u < alias_q[c]) ? c : alias_k[c];
-                bw[pick] += 1.0f;
-            }
-        } else {
-            for (int c = 0; c < P; ++c) {
-                double lam = (double)data.weight[c];
-                if (lam < 30.0) {
-                    double L_exp = std::exp(-lam), prod = 1.0; int k_cnt = 0;
-                    do { ++k_cnt; prod *= std::max(1e-16, (double)(splitmix64(st) >> 11) * (1.0 / 9007199254740992.0)); } while (prod > L_exp);
-                    bw[c] = (float)(k_cnt - 1);
-                } else {
-                    double u1 = std::max(1e-16, (double)(splitmix64(st) >> 11) * (1.0 / 9007199254740992.0));
-                    double u2 = (double)(splitmix64(st) >> 11) * (1.0 / 9007199254740992.0);
-                    double z = std::sqrt(-2.0 * std::log(u1)) * std::cos(6.283185307179586 * u2);
-                    bw[c] = (float)std::max(0.0, std::round(lam + std::sqrt(lam) * z));
-                }
-            }
+    using Cell = WaveTile<S>;
+    const PortPlan path(g, internal);
+    const int nt = (P + TILE - 1) / TILE;
+    const int width = nt * TILE;
+    const int threads = pml_max_threads();
+    const int lanes = std::min(threads, nt);
+    const int span = std::max(lanes, (int)std::ceil(std::sqrt((double)nt)));
+    const int step = span * TILE;
+    const int bytes = (M_eff <= (int)UINT8_MAX) ? 1 : (M_eff <= (int)UINT16_MAX ? 2 : (int)sizeof(float));
+    const bool keep = (P <= B_RELL / 2);
+    const bool partial = (!keep && M_eff > RELL_EXACT_MULTINOMIAL_CAP);
+
+    // Budget-aware SectorPlan & schedule selection:
+    // Prefer SectorSweep (zero full-tree rescan per Newton step!) whenever it fits inside the 32 MiB budget,
+    // and let small trees grow into 1 single group (0 border pass!) so all threads stay busy across edges.
+    static constexpr double SECTOR_BUDGET_BYTES = 32.0 * 1024.0 * 1024.0;
+    const double v_sz = (double)sizeof(Conditional<S>), z_sz = (double)sizeof(Values);
+    const double rp = (double)nt * RATES;
+    auto est_sector_bytes = [&](const SectorPlan& sp) -> double {
+        int act = std::min(threads, std::max(nt, sp.maximum));
+        double front = (sp.used > 0) ? (double)lanes * (g.E + 2.0 * path.extent) * v_sz : 0.0;
+        double ballot = (double)P * ((double)B_RELL * bytes + (double)lanes * sizeof(float));
+        return front + ((double)sp.used + sp.fringe) * rp * v_sz
+               + (double)sp.maximum * (rp + 4.0 * nt) * z_sz
+               + (double)act * (sp.fringe * v_sz + (4.0 * width + 2.0 * B_RELL) * sizeof(double) + sizeof(array<typename Cell::Four, RATES>))
+               + ballot;
+    };
+
+    // Try 1 single group first (best thread parallelism on small/medium trees, 0 border pass!); fall back to sqrt-balanced sectors.
+    SectorPlan sectors(g, path, internal, I);
+    double grouped_bytes = est_sector_bytes(sectors);
+    if (grouped_bytes > SECTOR_BUDGET_BYTES && I > 4) {
+        SectorPlan sq_sec(g, path, internal, 0);
+        double sq_bytes = est_sector_bytes(sq_sec);
+        if (sq_bytes < grouped_bytes) {
+            sectors = std::move(sq_sec);
+            grouped_bytes = sq_bytes;
         }
     }
 
-    const int nt = (P + TILE - 1) / TILE;
-    const int width = nt * TILE;
-    using State = Conditional<S>; using Buffer = typename Pruner<S>::Buffer;
-    using P5 = array<array<Mat<S>, 5>, RATES>;
-    auto rescale = [&](State& raw, const State& proj) {
-        for (int k = 0; k < K; ++k) {
-            V x{}, y{}, r{};
-            for (int s = 0; s < S; ++s) { x += m.pi[s] * raw.f[s][k]; y += m.pi[s] * proj.f[s][k]; }
-            for (int l = 0; l < LANES; ++l) r[l] = (x[l] > 0.0) ? (y[l] / x[l]) : 1.0;
-            for (int s = 0; s < S; ++s) raw.f[s][k] *= r;
+    const int all = (int)jobs.size();
+    const double per_job = (double)sizeof(array<typename Cell::Four, RATES>) + (double)span * sizeof(typename Cell::Mass)
+                           + (double)sizeof(Info<5>) + 2.0 * sizeof(FourFit::Vec5) + sizeof(double) + 4.0 * sizeof(int);
+    const double front_st = (double)lanes * (g.E + 2.0 * path.extent) * v_sz;
+    const double ballot_st = (double)(partial ? std::min(P, step) : P) * ((double)B_RELL * bytes + (double)lanes * sizeof(float));
+    const double streamed_bytes = front_st
+        + (double)all * (per_job + (keep ? 2.0 * P : (double)B_RELL + (double)step) * sizeof(double))
+        + ballot_st + (keep ? 2.0 * B_RELL * lanes * sizeof(double) : 0.0);
+
+    // Use SectorSweep whenever it fits the 32 MiB budget OR beats streamed memory; fall back to outer-chunked WaveTile otherwise.
+    const bool local = (grouped_bytes <= std::max(streamed_bytes, SECTOR_BUDGET_BYTES));
+    const bool window = (!local && partial);
+
+    VoteCounts counts(B_RELL, window ? std::min(P, step) : P, lanes, bytes, seed_base);
+    auto fill_votes = [&](int pos, int size) {
+        // Bounds validated outside omp parallel!
+        counts.load_omp(size, [&](float* bw, uint64_t& st) {
+            if (M_eff <= RELL_EXACT_MULTINOMIAL_CAP) {
+                std::fill_n(bw, size, 0.0f);
+                for (int j = 0; j < M_eff; ++j) {
+                    uint64_t r1 = splitmix64(st);
+                    int c = (int)(r1 % (uint64_t)P);
+                    double u = (double)(splitmix64(st) >> 11) * (1.0 / 9007199254740992.0);
+                    int pick = (u < alias_q[c]) ? c : alias_k[c];
+                    bw[pick] += 1.0f;
+                }
+            } else {
+                for (int j = 0; j < size; ++j) {
+                    double lam = (double)data.weight[pos + j];
+                    if (lam < 30.0) {
+                        double L_exp = std::exp(-lam), prod = 1.0; int k_cnt = 0;
+                        do { ++k_cnt; prod *= std::max(1e-16, (double)(splitmix64(st) >> 11) * (1.0 / 9007199254740992.0)); } while (prod > L_exp);
+                        bw[j] = (float)(k_cnt - 1);
+                    } else {
+                        double u1 = std::max(1e-16, (double)(splitmix64(st) >> 11) * (1.0 / 9007199254740992.0));
+                        double u2 = (double)(splitmix64(st) >> 11) * (1.0 / 9007199254740992.0);
+                        double z = std::sqrt(-2.0 * std::log(u1)) * std::cos(6.283185307179586 * u2);
+                        bw[j] = (float)std::max(0.0, std::round(lam + std::sqrt(lam) * z));
+                    }
+                }
+            }
+        });
+    };
+
+    if (!window) {
+        require(P > 0 && P <= counts.capacity, "invalid vote panel width");
+        #pragma omp parallel num_threads(lanes)
+        { fill_votes(0, P); }
+    }
+
+    auto vote_edge = [&](int id, double r1_ll, double r2_ll, const double* a, const double* b, int pos, int size, double* sums) {
+        int e = internal[id];
+        double delta = -2.0 * std::max(r1_ll, r2_ll);
+        if (t.edges[e].length <= 2e-7 || delta <= std::max(1e-4, resolution(ll0))) {
+            t.edges[e].support = 0.0;
+            return;
+        }
+        if (pos == 0) std::fill_n(sums, (size_t)2 * B_RELL, 0.0);
+        counts.add(window ? 0 : pos, size, a, b, r1_ll / M_eff_d, r2_ll / M_eff_d, sums);
+        if (size == P - pos) {
+            int passed = 0;
+            for (int i = 0; i < B_RELL; ++i) {
+                double s1 = sums[i], s2 = sums[i + B_RELL];
+                double hi = std::max(0.0, std::max(s1, s2));
+                double lo = std::min(0.0, std::min(s1, s2));
+                if (2.0 * (hi - lo) <= delta) ++passed;
+            }
+            t.edges[e].support = (double)passed / (double)B_RELL;
         }
     };
-    auto eval_tile = [&](Buffer& b, const FourFit& z, const P5& X, int start, double* out_pat, double* out_eq4_pat, double* out_eq4_ll) -> Info<5> {
-        array<Values, 5> grad{}; Values total{}; array<Values, 4> eq_total{};
-        for (int r = 0; r < RATES; ++r) {
-            State* a = &b.a[(size_t)2 * g.E * r]; State arm[4], A, B, L, R, tmp, parm;
-            auto [i, j] = g.child[2 * z.e]; auto [h, k] = g.child[2 * z.e + 1];
-            A.prod(a[i], a[j]); B.prod(a[h], a[k]);
-            R.project(p.P[(size_t)z.e * RATES + r], B);
-            Values weight = A.dot(R, m.pi);
-            if (out_eq4_pat) {
-                // Exact 4-arm-cut reachable equilibrium-projector faces: replace each incident arm u in {i,j,h,k} by 1*pi^T
-                // (keeping r == 0 exact). Cutting an incident arm reduces the remaining 3 subtrees to a 3-star with t_e
-                // transferred to u's sister, so BOTH NNI swap rivals strictly attain every face at t_u -> inf, t_e' -> 0.
-                if (m.rate[r] > 0.0) {
-                    L.project(p.P[(size_t)z.e * RATES + r], A);
-                    int aid[4] = {i, j, h, k};
-                    Values rest[4] = {a[j].dot(R, m.pi), a[i].dot(R, m.pi), a[k].dot(L, m.pi), a[h].dot(L, m.pi)};
-                    for (int u = 0; u < 4; ++u) {
-                        const State& au = a[aid[u]];
-                        for (int j0 = 0; j0 < K; ++j0) {
-                            V su{};
-                            for (int st = 0; st < S; ++st) su += m.pi[st] * au.f[st][j0];
-                            for (int l = 0; l < LANES; ++l) {
-                                double wl = weight[j0][l], pr = b.post[r][j0][l], rv = rest[u][j0][l];
-                                if (wl > 0.0 && pr > 0.0 && su[l] > 0.0 && rv > 0.0)
-                                    eq_total[u][j0][l] += pr * ((su[l] / wl) * rv);
+
+    if (local) {
+        const int active_thr = std::min(threads, std::max(nt, 2 * sectors.maximum)); (void)active_thr;
+        SectorSweep<S> cache(sectors, path, p);
+        const bool split_rivals = (sectors.maximum < 4 * threads && (double)sectors.maximum * 2.0 * width * sizeof(double) <= 4.0 * 1024.0 * 1024.0);
+        vector<double> blk_chosen(split_rivals ? checked_mul_sz((size_t)2 * sectors.maximum, width) : 0, 0.0);
+        #pragma omp parallel num_threads(active_thr)
+        {
+            vector<Conditional<S>> state(sectors.fringe);
+            array<vector<double>, 2> chosen = {vector<double>(split_rivals ? 0 : width, 0.0), vector<double>(split_rivals ? 0 : width, 0.0)};
+            vector<double> trial(width, 0.0), eq_best(P, 0.0), sums((size_t)2 * B_RELL, 0.0);
+            for (const auto& group : sectors.blocks) {
+                const int ng = (int)group.index.size();
+                #pragma omp for schedule(static)
+                for (int j = 0; j < nt; ++j)
+                    cache.make_tile(group, p, m, internal, posterior, state.data(), j);
+                if (split_rivals) {
+                    #pragma omp for schedule(dynamic, 1)
+                    for (int ji = 0; ji < 2 * ng; ++ji) {
+                        int i = ji / 2, u = ji & 1;
+                        int id = group.index[i];
+                        auto& z = jobs[2 * id + u];
+                        double* dst = blk_chosen.data() + (size_t)ji * width;
+                        std::fill_n(dst, width, 0.0);
+                        for (;;) {
+                            Info<5> sum = cache.evaluate(group, i, z, p, m, trial.data());
+                            if (std::isfinite(sum.ll) && sum.ll > z.ll) std::copy_n(trial.data(), P, dst);
+                            if (!z.update(sum, tol)) break;
+                        }
+                    }
+                }
+                #pragma omp for schedule(dynamic, 1)
+                for (int i = 0; i < ng; ++i) {
+                    int id = group.index[i];
+                    if (!split_rivals) {
+                        for (int u = 0; u < 2; ++u) {
+                            auto& z = jobs[2 * id + u];
+                            auto& best = chosen[u];
+                            std::fill(best.begin(), best.end(), 0.0);
+                            for (;;) {
+                                Info<5> sum = cache.evaluate(group, i, z, p, m, trial.data());
+                                if (std::isfinite(sum.ll) && sum.ll > z.ll) best.swap(trial);
+                                if (!z.update(sum, tol)) break;
                             }
                         }
                     }
-                } else {
-                    for (int u = 0; u < 4; ++u)
-                        for (int j0 = 0; j0 < K; ++j0)
-                            for (int l = 0; l < LANES; ++l)
-                                if (b.post[r][j0][l] > 0.0) eq_total[u][j0][l] += b.post[r][j0][l];
-                }
-            }
-            for (int u = 0; u < 4; ++u) {
-                int d = z.arm[u]; State raw = p.message(b, g, a, d, tmp); rescale(raw, a[d]);
-                arm[u].project(X[r][u], raw);
-            }
-            A.prod(arm[0], arm[1]); B.prod(arm[2], arm[3]);
-            R.project(X[r][4], B); L.project(X[r][4], A);
-            Values v = A.dot(R, m.pi);
-            for (int j0 = 0; j0 < K; ++j0) {
-                V w{};
-                for (int l = 0; l < LANES; ++l) {
-                    double wl = weight[j0][l], pr = b.post[r][j0][l];
-                    w[l] = (wl > 0.0 && pr > 0.0) ? (pr / wl) : 0.0;
-                }
-                total[j0] += w * v[j0]; weight[j0] = m.rate[r] * w;
-            }
-            tmp.project(m.Q, R); v = A.dot(tmp, m.pi);
-            for (int j0 = 0; j0 < K; ++j0) grad[4][j0] += weight[j0] * v[j0];
-            for (int u = 0; u < 4; ++u) {
-                tmp.project(m.Q, arm[u]); parm.prod(arm[u ^ 1], u < 2 ? R : L);
-                v = tmp.dot(parm, m.pi);
-                for (int j0 = 0; j0 < K; ++j0) grad[u][j0] += weight[j0] * v[j0];
-            }
-        }
-        Info<5> res;
-        for (int k = 0; k < K; ++k) {
-            V wt{};
-            for (int l = 0; l < LANES; ++l) {
-                int j = start + k * LANES + l;
-                if (j >= P) { total[k][l] = 1.0; continue; }
-                double w = wt[l] = data.weight[j];
-                double tv = total[k][l];
-                if (tv <= 0.0) { res.ll = -INFINITY; return res; }
-                double dl = std::log(tv / w);
-                if (out_pat) out_pat[j] = dl;
-                res.ll += w * dl;
-                if (out_eq4_pat) {
-                    for (int u = 0; u < 4; ++u) {
-                        double ev = eq_total[u][k][l];
-                        double deq = (ev > 0.0) ? std::log(ev / w) : -1e6;
-                        out_eq4_pat[(size_t)u * width + j] = deq;
-                        if (out_eq4_ll) out_eq4_ll[u] += w * deq;
+                    double eq_ll[4] = {0.0, 0.0, 0.0, 0.0};
+                    for (int tile = 0; tile < nt; ++tile) {
+                        const auto& eqv = cache.eq4[(size_t)i * nt + tile];
+                        for (int k = 0; k < K; ++k)
+                            for (int l = 0; l < LANES; ++l) {
+                                int j = tile * TILE + k * LANES + l;
+                                if (j >= P) continue;
+                                double w = data.weight[j];
+                                for (int u = 0; u < 4; ++u) {
+                                    double ev = eqv[u][k][l];
+                                    eq_ll[u] += w * ((ev > 0.0) ? std::log(ev / w) : -1e6);
+                                }
+                            }
                     }
+                    int best_u = 0;
+                    for (int u = 1; u < 4; ++u) if (eq_ll[u] > eq_ll[best_u]) best_u = u;
+                    double eq_l = eq_ll[best_u];
+                    double r1_ll = jobs[2 * id].ll, r2_ll = jobs[2 * id + 1].ll;
+                    const double* d1 = split_rivals ? (blk_chosen.data() + (size_t)(2 * i) * width) : chosen[0].data();
+                    const double* d2 = split_rivals ? (blk_chosen.data() + (size_t)(2 * i + 1) * width) : chosen[1].data();
+                    if (eq_l > r1_ll || eq_l > r2_ll) {
+                        for (int tile = 0; tile < nt; ++tile) {
+                            const auto& eqv = cache.eq4[(size_t)i * nt + tile][best_u];
+                            for (int k = 0; k < K; ++k)
+                                for (int l = 0; l < LANES; ++l) {
+                                    int j = tile * TILE + k * LANES + l;
+                                    if (j >= P) continue;
+                                    double w = data.weight[j], ev = eqv[k][l];
+                                    eq_best[j] = (ev > 0.0) ? std::log(ev / w) : -1e6;
+                                }
+                        }
+                        if (eq_l > r1_ll) { r1_ll = eq_l; d1 = eq_best.data(); }
+                        if (eq_l > r2_ll) { r2_ll = eq_l; d2 = eq_best.data(); }
+                    }
+                    vote_edge(id, r1_ll, r2_ll, d1, d2, 0, P, sums.data());
                 }
             }
-            V y[5];
-            for (int u = 0; u < 5; ++u) {
-                y[u] = grad[u][k] / total[k];
-                V f = wt * y[u]; res.g[u] += hsum(f);
-                for (int v = 0; v <= u; ++v) res.h[u][v] += hsum(f * y[v]);
-            }
         }
-        return res;
-    };
+    } else {
+        // Outer-chunked WaveTile: caps streamed RAM at ~192 MiB even at 10k x 10k AA!
+        using Transition = array<typename Cell::Four, RATES>;
+        const double bytes_per_edge_st = 2.0 * (per_job + (keep ? 2.0 * P : (double)B_RELL + (double)step) * sizeof(double));
+        const int E_OUTER = std::clamp((int)((192.0 * 1024.0 * 1024.0) / std::max(1.0, bytes_per_edge_st)), std::min(64, I), I);
 
-    const size_t bytes_per_edge = (size_t)8 * (size_t)width * sizeof(double) + (size_t)2 * sizeof(P5);
-    const int ECHUNK = std::clamp((int)((32ULL << 20) / std::max((size_t)1, bytes_per_edge)), 64, 1024);
-    for (int e0 = 0; e0 < (int)internal.size(); e0 += ECHUNK) {
-        int ec = std::min(ECHUNK, (int)internal.size() - e0);
-        int jc = 2 * ec;
-        vector<double> best_dl((size_t)jc * width, 0.0);
-        vector<double> tmp_dl((size_t)jc * width, 0.0);
-        vector<double> eq_dl((size_t)4 * ec * width, 0.0);
-        vector<double> eq_ll((size_t)4 * ec, 0.0);
-        bool first_iter = true;
-        vector<int> todo(jc); std::iota(todo.begin(), todo.end(), 0);
-        while (!todo.empty()) {
-            int M_j = (int)todo.size();
-            vector<P5> X(M_j); vector<Info<5>> sum(M_j);
-            #pragma omp parallel
-            {
-                Buffer b(g.n, g.E, false); vector<Info<5>> acc(M_j);
-                #pragma omp for schedule(static)
-                for (int i = 0; i < M_j; ++i)
-                    for (int r = 0; r < RATES; ++r)
-                        for (int u = 0; u < 5; ++u)
-                            m.eig.template transition_P_fixed<S>(m.rate[r] * jobs[2 * e0 + todo[i]].next[u], X[i][r][u].data());
-                #pragma omp for schedule(static, 1) ordered
-                for (int ci = 0; ci < nt; ++ci) {
-                    int start = ci * TILE; p.inward(b, m, start);
-                    for (int r = 0; r < RATES; ++r) {
-                        State* a = &b.a[(size_t)2 * g.E * r];
-                        for (int j = g.E; j < 2 * g.E; ++j) {
-                            int d = g.order[j]; State q_st;
-                            const State& x = p.message(b, g, a, d, q_st);
-                            a[d].project(p.P[(size_t)(d / 2) * RATES + r], x); a[d].scale(nullptr);
+        vector<Cell> workers;
+        workers.reserve(lanes);
+        for (int i = 0; i < lanes; ++i) workers.emplace_back(p, path, 0);
+
+        for (int e0 = 0; e0 < I; e0 += E_OUTER) {
+            const int ec = std::min(E_OUTER, I - e0);
+            const int jc = 2 * ec;
+            vector<Transition> X(jc);
+            vector<FourFit::Vec5> choices(jc), selected(jc);
+            vector<double> best(jc, -INFINITY);
+            vector<int> current(jc, 0), order(jc), where(jc, -1);
+            std::iota(order.begin(), order.end(), 0);
+            vector<Info<5>> sums(jc);
+            vector<vector<typename Cell::Mass>> bank(span);
+            for (auto& row : bank) row.resize(jc);
+            vector<double> profiles(keep ? checked_mul_sz((size_t)2 * jc, P) : 0, 0.0);
+            vector<double> partial(keep ? 0 : checked_mul_sz(jc, B_RELL), 0.0);
+            vector<double> chunk(keep ? 0 : checked_mul_sz(jc, step), 0.0);
+            vector<double> eq_ll_all((size_t)4 * ec, 0.0);
+            vector<int> best_u_arr(ec, 0);
+            vector<double> eq_keep_dl(keep ? checked_mul_sz(ec, P) : 0, 0.0);
+            vector<double> eq_chunk_dl(keep ? 0 : checked_mul_sz(ec, step), 0.0);
+            vector<int> eq_need_u(ec, -1);
+
+            auto profile = [&](int lid, bool attempt) -> double* {
+                return profiles.data() + ((size_t)2 * lid + (current[lid] ^ (int)attempt)) * P;
+            };
+
+            auto process = [&]<bool optimize>(const vector<int>& ids, bool collect_eq4, bool emit_votes) {
+                int count = (int)ids.size();
+                if (!count && !collect_eq4 && !emit_votes) return;
+                std::fill(where.begin(), where.end(), -1);
+                for (int i = 0; i < count; ++i) { where[ids[i]] = i; sums[i] = {}; }
+                // Validate window bounds OUTSIDE omp parallel!
+                if (emit_votes && window) {
+                    require(std::min(P, step) <= counts.capacity, "vote window overflow");
+                    // Reset VoteCounts RNG state per outer edge chunk so every chunk sees identical draws!
+                    for (int b = 0; b < B_RELL; ++b)
+                        counts.state[b] = seed_base ^ ((uint64_t)(b + 1) * 0xD1B54A32D192ED03ULL);
+                }
+                vector<vector<array<Values, 4>>> eq4_bank(collect_eq4 ? span : 0);
+                for (auto& row : eq4_bank) row.resize(ec);
+                vector<vector<Values>> eq1_bank((emit_votes && !keep) ? span : 0);
+                for (auto& row : eq1_bank) row.resize(ec);
+                if (collect_eq4) std::fill(eq_ll_all.begin(), eq_ll_all.end(), 0.0);
+
+                #pragma omp parallel num_threads(lanes)
+                {
+                    #pragma omp for schedule(static)
+                    for (int i = 0; i < count; ++i) {
+                        const auto& t0 = choices[ids[i]];
+                        for (int r = 0; r < RATES; ++r)
+                            for (int u = 0; u < 5; ++u)
+                                m.eig.template transition_P_fixed<S>(m.rate[r] * t0[u], X[i][r][u].data());
+                    }
+                    for (int tile = 0; tile < nt; tile += span) {
+                        int lc = std::min(span, nt - tile);
+                        int left = tile * TILE, amount = std::min(lc * TILE, P - left);
+                        #pragma omp for schedule(static)
+                        for (int k = 0; k < lc; ++k) {
+                            auto& w = workers[pml_thread_num()];
+                            w.block.swap(bank[k]);
+                            for (int r = 0; r < RATES; ++r)
+                                w.template apply<optimize>(
+                                    path, p, m, where, X, posterior[tile + k], left + k * TILE, r,
+                                    e0, ec,
+                                    collect_eq4 ? eq4_bank[k].data() : nullptr,
+                                    (emit_votes && !keep) ? eq_need_u.data() : nullptr,
+                                    (emit_votes && !keep) ? eq1_bank[k].data() : nullptr
+                                );
+                            w.block.swap(bank[k]);
+                        }
+                        if (collect_eq4) {
+                            #pragma omp for schedule(static)
+                            for (int lx = 0; lx < ec; ++lx) {
+                                for (int k = 0; k < lc; ++k) {
+                                    int pos = left + k * TILE;
+                                    const auto& eqv = eq4_bank[k][lx];
+                                    for (int kk = 0; kk < K; ++kk)
+                                        for (int ll = 0; ll < LANES; ++ll) {
+                                            int j = pos + kk * LANES + ll;
+                                            if (j >= P) continue;
+                                            double w = data.weight[j];
+                                            for (int u = 0; u < 4; ++u) {
+                                                double ev = eqv[u][kk][ll];
+                                                eq_ll_all[(size_t)4 * lx + u] += w * ((ev > 0.0) ? std::log(ev / w) : -1e6);
+                                            }
+                                        }
+                                }
+                            }
+                        }
+                        if (emit_votes && !keep) {
+                            #pragma omp for schedule(static)
+                            for (int lx = 0; lx < ec; ++lx) {
+                                if (eq_need_u[lx] < 0) continue;
+                                double* dst_eq = eq_chunk_dl.data() + (size_t)lx * step;
+                                for (int k = 0; k < lc; ++k) {
+                                    int pos = left + k * TILE;
+                                    const auto& eqv = eq1_bank[k][lx];
+                                    for (int kk = 0; kk < K; ++kk)
+                                        for (int ll = 0; ll < LANES; ++ll) {
+                                            int j = pos + kk * LANES + ll;
+                                            if (j >= P) continue;
+                                            double w = data.weight[j], ev = eqv[kk][ll];
+                                            dst_eq[k * TILE + kk * LANES + ll] = (ev > 0.0) ? std::log(ev / w) : -1e6;
+                                        }
+                                }
+                            }
+                        }
+                        #pragma omp for schedule(static)
+                        for (int i = 0; i < count; ++i) {
+                            int lid = ids[i];
+                            for (int k = 0; k < lc; ++k) {
+                                int pos = left + k * TILE;
+                                if constexpr (optimize) {
+                                    double* out = keep ? (profile(lid, true) + pos) : nullptr;
+                                    sums[i].add(Cell::template complete<true>(bank[k][i], data, pos, out));
+                                } else {
+                                    array<double, TILE> out{};
+                                    sums[i].add(Cell::template complete<false>(bank[k][i], data, pos, out.data()));
+                                    int sz = std::min(P - pos, TILE);
+                                    if (emit_votes) {
+                                        if (best[lid] == -INFINITY) out.fill(0.0);
+                                        std::copy_n(out.data(), sz, chunk.data() + (size_t)lid * step + k * TILE);
+                                    }
+                                }
+                            }
+                        }
+                        if (emit_votes) {
+                            if (window) fill_votes(left, amount);
+                            #pragma omp for schedule(static)
+                            for (int lx = 0; lx < ec; ++lx) {
+                                int gid = e0 + lx;
+                                double eq_l = eq_ll_all[(size_t)4 * lx + best_u_arr[lx]];
+                                double r1 = jobs[2 * gid].ll, r2 = jobs[2 * gid + 1].ll;
+                                const double* x1 = chunk.data() + (size_t)(2 * lx) * step;
+                                const double* x2 = x1 + step;
+                                const double* de = eq_chunk_dl.data() + (size_t)lx * step;
+                                if (eq_l > r1) { r1 = eq_l; x1 = de; }
+                                if (eq_l > r2) { r2 = eq_l; x2 = de; }
+                                vote_edge(gid, r1, r2, x1, x2, left, amount, partial.data() + (size_t)(2 * lx) * B_RELL);
+                            }
                         }
                     }
-                    vector<double> eq_acc(first_iter ? (size_t)4 * ec : 0, 0.0);
-                    for (int i = 0; i < M_j; ++i) {
-                        int lid = todo[i];
-                        bool do_eq = (first_iter && (lid % 2 == 0));
-                        acc[i] = eval_tile(b, jobs[2 * e0 + lid], X[i], start,
-                                           tmp_dl.data() + (size_t)lid * width,
-                                           do_eq ? (eq_dl.data() + (size_t)4 * (lid / 2) * width) : nullptr,
-                                           do_eq ? (&eq_acc[(size_t)4 * (lid / 2)]) : nullptr);
-                    }
-                    #pragma omp ordered
-                    {
-                        for (int i = 0; i < M_j; ++i) sum[i].add(acc[i]);
-                        if (first_iter) for (size_t lx = 0; lx < (size_t)4 * ec; ++lx) eq_ll[lx] += eq_acc[lx];
-                    }
                 }
-            }
-            vector<int> pending;
-            for (int i = 0; i < M_j; ++i) {
-                int lid = todo[i]; auto& z = jobs[2 * e0 + lid];
-                if (std::isfinite(sum[i].ll) && sum[i].ll > z.ll) std::copy_n(tmp_dl.data() + (size_t)lid * width, P, best_dl.data() + (size_t)lid * width);
-                if (z.update(sum[i], tol)) pending.push_back(lid);
-            }
-            first_iter = false;
-            pending.swap(todo);
-        }
+            };
 
-        #pragma omp parallel for schedule(static)
-        for (int lx = 0; lx < ec; ++lx) {
-            int e = internal[e0 + lx];
-            const auto& j1 = jobs[2 * (e0 + lx)];
-            const auto& j2 = jobs[2 * (e0 + lx) + 1];
-            // Lift either 5-branch rival to the best of the 4 reachable incident-arm equilibrium faces whenever eq_l > rival.ll.
-            // Cutting an incident arm is strictly attainable by both NNI rivals (at t_u -> inf, t_e' -> 0).
-            int best_u = 0;
-            for (int u = 1; u < 4; ++u) if (eq_ll[(size_t)4 * lx + u] > eq_ll[(size_t)4 * lx + best_u]) best_u = u;
-            double eq_l = eq_ll[(size_t)4 * lx + best_u];
-            double r1_ll = j1.ll, r2_ll = j2.ll;
-            const double* d1 = best_dl.data() + (size_t)(2 * lx) * width;
-            const double* d2 = best_dl.data() + (size_t)(2 * lx + 1) * width;
-            const double* de = eq_dl.data() + (size_t)(4 * lx + best_u) * width;
-            if (eq_l > r1_ll) { r1_ll = eq_l; d1 = de; }
-            if (eq_l > r2_ll) { r2_ll = eq_l; d2 = de; }
-            double delta_obs = -2.0 * std::max(r1_ll, r2_ll);
-            if (t.edges[e].length <= 2e-7 || delta_obs <= std::max(1e-4, resolution(ll0))) { t.edges[e].support = 0.0; continue; }
-            double m1 = r1_ll / M_eff_d, m2 = r2_ll / M_eff_d;
-            int n_pass = 0;
-            for (int b = 0; b < B_RELL; ++b) {
-                const float* bw = boot_w.data() + (size_t)b * P;
-                double s1 = 0.0, s2 = 0.0;
-                for (int c = 0; c < P; ++c) {
-                    double w = (double)bw[c];
-                    s1 += w * (d1[c] - m1);
-                    s2 += w * (d2[c] - m2);
+            vector<int> todo = order;
+            bool first_iter = true;
+            while (!todo.empty()) {
+                for (int lid : todo) choices[lid] = jobs[2 * e0 + lid].next;
+                process.template operator()<true>(todo, first_iter, false);
+                first_iter = false;
+                int carry = 0;
+                for (int j = 0; j < (int)todo.size(); ++j) {
+                    int lid = todo[j];
+                    auto& z = jobs[2 * e0 + lid];
+                    auto& u = sums[j];
+                    if (std::isfinite(u.ll) && u.ll > z.ll) {
+                        selected[lid] = z.next; best[lid] = u.ll;
+                        if (keep) current[lid] ^= 1;
+                    }
+                    if (z.update(u, tol)) todo[carry++] = lid;
                 }
-                double hi = std::max(0.0, std::max(s1, s2));
-                double lo = std::min(0.0, std::min(s1, s2));
-                if (2.0 * (hi - lo) <= delta_obs) ++n_pass;
+                todo.resize(carry);
             }
-            t.edges[e].support = (double)n_pass / (double)B_RELL;
+
+            // Pick best 4-arm-cut face per edge and mark edges where eq_l lifts either rival!
+            bool any_eq_lift = false;
+            for (int lx = 0; lx < ec; ++lx) {
+                int bu = 0;
+                for (int u = 1; u < 4; ++u) if (eq_ll_all[(size_t)4 * lx + u] > eq_ll_all[(size_t)4 * lx + bu]) bu = u;
+                best_u_arr[lx] = bu;
+                double eq_l = eq_ll_all[(size_t)4 * lx + bu];
+                int gid = e0 + lx;
+                if (eq_l > jobs[2 * gid].ll || eq_l > jobs[2 * gid + 1].ll) {
+                    eq_need_u[lx] = bu;
+                    any_eq_lift = true;
+                }
+            }
+
+            if (keep) {
+                // If any edge needs an equilibrium face vector, compute ONLY those winning faces in one tile pass!
+                if (any_eq_lift) {
+                    vector<vector<Values>> eq1_k(span);
+                    for (auto& row : eq1_k) row.resize(ec);
+                    std::fill(where.begin(), where.end(), -1);
+                    #pragma omp parallel num_threads(lanes)
+                    {
+                        for (int tile = 0; tile < nt; tile += span) {
+                            int lc = std::min(span, nt - tile);
+                            int left = tile * TILE;
+                            #pragma omp for schedule(static)
+                            for (int k = 0; k < lc; ++k) {
+                                auto& w = workers[pml_thread_num()];
+                                for (int r = 0; r < RATES; ++r)
+                                    w.template apply<false>(path, p, m, where, X, posterior[tile + k], left + k * TILE, r,
+                                                            e0, ec, nullptr, eq_need_u.data(), eq1_k[k].data());
+                            }
+                            #pragma omp for schedule(static)
+                            for (int lx = 0; lx < ec; ++lx) {
+                                if (eq_need_u[lx] < 0) continue;
+                                double* dst = eq_keep_dl.data() + (size_t)lx * P;
+                                for (int k = 0; k < lc; ++k) {
+                                    int pos = left + k * TILE;
+                                    const auto& eqv = eq1_k[k][lx];
+                                    for (int kk = 0; kk < K; ++kk)
+                                        for (int ll = 0; ll < LANES; ++ll) {
+                                            int j = pos + kk * LANES + ll;
+                                            if (j >= P) continue;
+                                            double w = data.weight[j], ev = eqv[kk][ll];
+                                            dst[j] = (ev > 0.0) ? std::log(ev / w) : -1e6;
+                                        }
+                                }
+                            }
+                        }
+                    }
+                }
+                #pragma omp parallel num_threads(lanes)
+                {
+                    vector<double> tmp((size_t)2 * B_RELL, 0.0);
+                    #pragma omp for schedule(static)
+                    for (int lx = 0; lx < ec; ++lx) {
+                        int gid = e0 + lx;
+                        double eq_l = eq_ll_all[(size_t)4 * lx + best_u_arr[lx]];
+                        double r1 = jobs[2 * gid].ll, r2 = jobs[2 * gid + 1].ll;
+                        const double* d1 = profile(2 * lx, false);
+                        const double* d2 = profile(2 * lx + 1, false);
+                        const double* de = eq_keep_dl.data() + (size_t)lx * P;
+                        if (eq_l > r1) { r1 = eq_l; d1 = de; }
+                        if (eq_l > r2) { r2 = eq_l; d2 = de; }
+                        vote_edge(gid, r1, r2, d1, d2, 0, P, tmp.data());
+                    }
+                }
+            } else {
+                for (int i = 0; i < jc; ++i) if (best[i] > -INFINITY) choices[i] = selected[i];
+                process.template operator()<false>(order, false, true);
+                // FMA-safe recomputation verification!
+                for (int i = 0; i < jc; ++i)
+                    if (best[i] > -INFINITY)
+                        require(std::abs(sums[i].ll - best[i]) <= std::max(1e-9, 1e-12 * std::abs(best[i])), "changed trial profile");
+            }
         }
     }
     return 1.0;
 }
-
 
 } // namespace pathml
 } // namespace cladon

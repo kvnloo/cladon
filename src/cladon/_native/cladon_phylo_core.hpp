@@ -522,7 +522,7 @@ static UnrootedTree build_bionj(int N, const double* D_in) {
     return T;
 }
 
-// Fast O(N * sqrt(N)) / O(N log N) Landmark-BIONJ + Incremental Distance-Insertion Starting Tree for large N (>800)
+// Fast O(N * sqrt(N)) Landmark-BIONJ Starting Tree for large N (>800)
 // Recursive O(N sqrt(N)) Landmark-BIONJ (scales landmarks as ceil(2*sqrt(N)) and recurses cleanly
 // into buckets > 180 — ZERO greedy chain insertion at 10k-100k taxa!)
 static UnrootedTree build_fast_large_tree_rec(
@@ -1654,7 +1654,7 @@ struct PhyloMLEngine {
     void alloc_clvs(const UnrootedTree& T) {
         int E = (int)T.edges.size();
         int n_dir = 2 * E;
-        use_f32_clv = (N > 2000);
+        use_f32_clv = use_f32_clv || (N > 2000);
         clv.clear(); clv_f32.clear();
         if (use_f32_clv) clv_f32.resize(n_dir);
         else             clv.resize(n_dir);

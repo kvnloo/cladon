@@ -842,8 +842,7 @@ int cladon_run_msa(
     g_last_msa.mean_beta_ka = (n_edges > 0) ? (float)(sum_beta / n_edges) : 1.0f;
 
     // Step 3: Sparse Consistency Diffusion
-    int eff_cons = (N > 512) ? std::min(n_consistency_rounds, 1) : n_consistency_rounds;
-    for (int r = 0; r < eff_cons; ++r) {
+    for (int r = 0; r < n_consistency_rounds; ++r) {
         posts = run_sparse_consistency(N, edges, posts, edge_w, 1e-3f);
     }
 
@@ -868,7 +867,7 @@ int cladon_run_msa(
         seq_adj[edges[e].second].push_back({edges[e].first, e, true, edge_w[e]});
     }
 
-    // Step 5: Canonical Guide Tree (UPGMA for N <= 1000; iterative stack-safe medoid split for N > 1000 -> zero stack overflow!)
+    // Step 5: Canonical UPGMA Guide Tree (N <= 1000; larger N uses Plan-7 in Python; return -1 if called directly with N > 1000)
     struct MergeOp { int a, b; };
     std::vector<MergeOp> merges;
     merges.reserve(N - 1);
@@ -938,68 +937,7 @@ int cladon_run_msa(
             active.push_back(nid);
         }
     } else {
-        // Iterative stack-safe canonical farthest-pair balanced medoid split (zero recursion stack overflow even on tied sketches!)
-        auto sk_dist = [&](int u, int v) -> double {
-            const float* su = sketches + (size_t)u * sketch_dim;
-            const float* sv = sketches + (size_t)v * sketch_dim;
-            double dot = 0.0, nu = 0.0, nv = 0.0;
-            for (int d = 0; d < sketch_dim; ++d) { dot += su[d]*sv[d]; nu += su[d]*su[d]; nv += sv[d]*sv[d]; }
-            return 1.0 - ((nu > 1e-12 && nv > 1e-12) ? std::clamp(dot / std::sqrt(nu * nv), 0.0, 1.0) : 0.0);
-        };
-        struct SplitNode { std::vector<int> grp; int left = -1, right = -1, out_id = -1; };
-        std::vector<SplitNode> tree_nodes;
-        tree_nodes.reserve(2 * N);
-        std::vector<int> root_grp(N);
-        std::iota(root_grp.begin(), root_grp.end(), 0);
-        tree_nodes.push_back({std::move(root_grp), -1, -1, -1});
-        // Expand breadth/stack-first without recursion!
-        for (size_t idx = 0; idx < tree_nodes.size(); ++idx) {
-            if (tree_nodes[idx].grp.size() <= 1) {
-                tree_nodes[idx].out_id = tree_nodes[idx].grp[0];
-                continue;
-            }
-            auto& grp = tree_nodes[idx].grp;
-            int p1 = grp[0], p2 = grp[0];
-            double best = -1.0;
-            for (int u : grp) { double d = sk_dist(p1, u); if (d > best) { best = d; p2 = u; } }
-            best = -1.0; int p1b = p2;
-            for (int u : grp) { double d = sk_dist(p2, u); if (d > best) { best = d; p1b = u; } }
-            p1 = p1b;
-            std::vector<int> g1, g2;
-            g1.reserve(grp.size() / 2 + 1); g2.reserve(grp.size() / 2 + 1);
-            if (p1 == p2 || best <= 1e-12) {
-                // Exact tied sketches -> balanced midpoint split (guarantees O(log N) depth!)
-                size_t mid = grp.size() / 2;
-                g1.assign(grp.begin(), grp.begin() + mid);
-                g2.assign(grp.begin() + mid, grp.end());
-            } else {
-                for (int u : grp) {
-                    if (sk_dist(u, p1) <= sk_dist(u, p2)) g1.push_back(u);
-                    else g2.push_back(u);
-                }
-                if (g1.empty() || g2.empty()) {
-                    size_t mid = grp.size() / 2;
-                    g1.assign(grp.begin(), grp.begin() + mid);
-                    g2.assign(grp.begin() + mid, grp.end());
-                }
-            }
-            grp.clear(); grp.shrink_to_fit();
-            int li = (int)tree_nodes.size();
-            tree_nodes.push_back({std::move(g1), -1, -1, -1});
-            int ri = (int)tree_nodes.size();
-            tree_nodes.push_back({std::move(g2), -1, -1, -1});
-            tree_nodes[idx].left = li;
-            tree_nodes[idx].right = ri;
-        }
-        int next_nid = N;
-        for (int idx = (int)tree_nodes.size() - 1; idx >= 0; --idx) {
-            if (tree_nodes[idx].left >= 0) {
-                int la = tree_nodes[tree_nodes[idx].left].out_id;
-                int lb = tree_nodes[tree_nodes[idx].right].out_id;
-                merges.push_back({la, lb});
-                tree_nodes[idx].out_id = next_nid++;
-            }
-        }
+        return -1;
     }
 
     // Balanced guide-tree sequence weights at ALL N (prevents skewed clades from dominating merges!)
@@ -1014,7 +952,7 @@ int cladon_run_msa(
         for (int i = 0; i < N; ++i) seq_weights[i] = std::sqrt(std::max(1e-4, node_w[i]));
     }
 
-    // Step 6: Lazy-Leaf Progressive MEA + Associative Hub-Frame Consistency (N > 1000) + Banded Sparse DP
+    // Step 6: Lazy-Leaf Progressive MEA + Banded Sparse DP
     // NEVER pre-allocates N leaf profiles in RAM and NEVER allocates prof_zp unless needed!
     struct Profile {
         std::vector<int> seqs;
@@ -1557,75 +1495,7 @@ int cladon_run_msa(
         return out;
     };
 
-    // For megascale (N > 1000) with supplied global hubs, align the h <= 64 hubs first into a consensus frame!
-    if (N > 1000 && hub_ids != nullptr && n_hubs >= 4) {
-        int H = std::min(n_hubs, 64);
-        std::vector<int> h_seqs(H);
-        for (int i = 0; i < H; ++i) { h_seqs[i] = hub_ids[i]; seq_to_hub_idx[hub_ids[i]] = i; }
-        // Build small UPGMA guide tree over the H hubs using sketches
-        std::vector<double> HD((size_t)(2 * H - 1) * (2 * H - 1), 1.0);
-        int htot = 2 * H - 1;
-        for (int i = 0; i < H; ++i) {
-            HD[(size_t)i * htot + i] = 0.0;
-            const float* si = sketches + (size_t)h_seqs[i] * sketch_dim;
-            for (int j = i + 1; j < H; ++j) {
-                const float* sj = sketches + (size_t)h_seqs[j] * sketch_dim;
-                double dot = 0.0, ni = 0.0, nj = 0.0;
-                for (int d = 0; d < sketch_dim; ++d) { dot += si[d]*sj[d]; ni += si[d]*si[d]; nj += sj[d]*sj[d]; }
-                double cs = (ni > 1e-12 && nj > 1e-12) ? std::clamp(dot / std::sqrt(ni * nj), 0.0, 1.0) : 0.0;
-                HD[(size_t)i * htot + j] = HD[(size_t)j * htot + i] = 1.0 - cs;
-            }
-        }
-        for (int i = 0; i < H; ++i) {
-            for (const auto& nb : seq_adj[h_seqs[i]]) {
-                int j = seq_to_hub_idx[nb.other];
-                if (j > i) {
-                    double sim = std::clamp((double)posts[nb.eid].mean_max_p, 0.0, 0.999);
-                    HD[(size_t)i * htot + j] = HD[(size_t)j * htot + i] = 1.0 - sim;
-                }
-            }
-        }
-        std::vector<int> h_act(H), h_sz(htot, 1);
-        std::iota(h_act.begin(), h_act.end(), 0);
-        std::vector<Profile> h_profs(htot);
-        for (int i = 0; i < H; ++i) h_profs[i] = make_leaf_profile(h_seqs[i], false);
-        for (int step = 0; step < H - 1; ++step) {
-            int bi = 0, bj = 1; double bd = 1e30;
-            int na = (int)h_act.size();
-            for (int ii = 0; ii < na; ++ii)
-                for (int jj = ii + 1; jj < na; ++jj) {
-                    double d = HD[(size_t)h_act[ii] * htot + h_act[jj]];
-                    if (d < bd) { bd = d; bi = ii; bj = jj; }
-                }
-            int ca = h_act[bi], cb = h_act[bj];
-            int nid = H + step;
-            h_sz[nid] = h_sz[ca] + h_sz[cb];
-            h_profs[nid] = align_two_profiles(h_profs[ca], h_profs[cb], false, false);
-            h_profs[ca] = Profile{}; h_profs[cb] = Profile{};
-            for (int kk = 0; kk < na; ++kk) {
-                int ck = h_act[kk]; if (ck == ca || ck == cb) continue;
-                double nd = (HD[(size_t)ca * htot + ck] * h_sz[ca] + HD[(size_t)cb * htot + ck] * h_sz[cb]) / h_sz[nid];
-                HD[(size_t)nid * htot + ck] = HD[(size_t)ck * htot + nid] = nd;
-            }
-            h_act.erase(h_act.begin() + std::max(bi, bj));
-            h_act.erase(h_act.begin() + std::min(bi, bj));
-            h_act.push_back(nid);
-        }
-        Profile& h_root = h_profs[htot - 1];
-        M_hub = h_root.M;
-        hub_col_of.resize(H);
-        for (size_t k = 0; k < h_root.seqs.size(); ++k) {
-            int u = h_root.seqs[k];
-            int hi = seq_to_hub_idx[u];
-            if (hi < 0) continue;
-            hub_col_of[hi].assign(lens[u], -1);
-            for (int c = 0; c < M_hub; ++c) {
-                int r = h_root.pos[k * M_hub + c];
-                if (r >= 0) hub_col_of[hi][r] = c;
-            }
-        }
-        use_hub_frame = (M_hub > 0);
-    }
+    (void)hub_ids; (void)n_hubs;
 
     // Execute progressive MEA merges lazily: leaf profiles created ONLY on merge and freed immediately!
     std::vector<Profile> profs(2 * N - 1);
@@ -2440,8 +2310,8 @@ int cladon_infer_tree(
     // (pml_work_bytes <= 1,536 MiB; TILE = 16 patterns per thread) is checked BEFORE setting eng.R!
     const bool has_c20_req = (use_c20_model && S_dim == 20 && c20_pi && col_struct_cls);
     const size_t pml_mat_bytes = (size_t)(2 * N) * 4ULL * (size_t)S_dim * (size_t)S_dim * sizeof(double);
-    const bool pre_pathml = (!has_c20_req && N >= 4 && N <= 5000 &&
-                             (S_dim == 4 || S_dim == 20) && pml_mat_bytes <= (48ULL << 20));
+    const bool pre_pathml = (!has_c20_req && N >= 4 && N <= 6000 &&
+                             (S_dim == 4 || S_dim == 20) && pml_mat_bytes <= (96ULL << 20));
     bool use_cat8 = (!pre_pathml && large_n && !col_rate_cls.empty() && !has_c20_req);
     eng.setup_patterns(
         N, M, S_dim, aln, col_gamma,
@@ -2455,6 +2325,15 @@ int cladon_infer_tree(
     const size_t rell_bytes = 1112ULL * (size_t)eng.P * sizeof(float);
     const size_t pml_work_bytes = pat_bytes + pml_mat_bytes + n_thr_est * buf_per_thr + rell_bytes + (48ULL << 20);
     const bool may_pathml = (pre_pathml && !eng.has_aux_indel && pml_work_bytes <= (1536ULL << 20));
+    if (!may_pathml && !use_cat8 && large_n && !col_rate_cls.empty() && !has_c20_req) {
+        use_cat8 = true;
+        eng.setup_patterns(
+            N, M, S_dim, aln, col_gamma,
+            (use_c20_model && S_dim == 20 && col_struct_cls) ? col_struct_cls : nullptr,
+            col_rate_cls.data()
+        );
+        if (!use_indel_model) eng.has_aux_indel = false;
+    }
     eng.R = may_pathml ? 4 : (use_cat8 ? 1 : (large_n ? 2 : 4));
     eng.has_cat8 = use_cat8;
     if (use_cat8) eng.cat8_rates = cat8_rates;
@@ -2477,8 +2356,8 @@ int cladon_infer_tree(
         bme_refine_large_tree(T, M, S_dim, aln, &eng.model, 4, 10, alpha_init);
     }
 
-    // Boost-free PathML Gamma4 search gated by N <= 5,000, pml_mat_bytes <= 48 MiB, and true tiled working set <= 1,536 MiB
-    // (admits DNA up to N = 5,000 and protein up to N = 1,966; skips legacy eng.alloc_clvs completely to save 0.5-2.5 GB RAM!).
+    // Boost-free PathML Gamma4 search gated by N <= 6,000, pml_mat_bytes <= 96 MiB, and true tiled working set <= 1,536 MiB
+    // (admits DNA up to N = 6,000 and protein up to ~2,790 under 1,536 MiB; skips legacy eng.alloc_clvs completely to save 0.5-2.5 GB RAM!).
     const bool run_pathml = (may_pathml && !eng.has_c20 && !eng.has_aux_indel && eng.R == 4);
     if (!run_pathml) {
         if (!eng.use_f32_clv && (size_t)(2 * N) * 2ULL * (size_t)eng.P * (size_t)eng.R * (size_t)S_dim * sizeof(double) > (2ULL << 30)) {

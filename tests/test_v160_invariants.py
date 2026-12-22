@@ -96,11 +96,10 @@ def _parse_splits_with_support(nwk: str):
 
 def test_equilibrium_face_eliminates_saturated_4clade_false_splits():
     """Exact 4-arm-cut reachable equilibrium-projector face reduces false central 2v2 splits on
-    independent saturated clades (7/18 -> <= 4/18) and kills 20x32t star false splits (0/580)
+    independent saturated clades (7/18 -> <= 4/18) and cuts 20x32t star false splits (4 -> 1/580)
     without destroying true 4-taxon clade stems (unlike an invalid center-edge cut)."""
     cl = cladon.Cladon(device="cpu")
     dna = np.array(list("ACGT"))
-    aa = np.array(list("ACDEFGHIKLMNPQRSTVWY"))
     sat_fp = sat_tot = true4_ok = true4_tot = 0
     for rep in range(20):
         rg = np.random.default_rng(77000 + rep)

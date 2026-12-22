@@ -82,6 +82,22 @@ struct SparsePost {
     float boundary_mass = 0.0f;
 };
 
+struct ClampedGapParams {
+    float d1, d2, e1, e2, ld1, ld2, log_e1, log_1me1, log_e2, log_1me2, log_mm;
+    static ClampedGapParams from(float delta1, float delta2, float eps1, float eps2) {
+        ClampedGapParams g;
+        g.d1 = std::clamp(delta1, 1e-5f, 0.24f);
+        g.d2 = std::clamp(delta2, 1e-6f, 0.12f);
+        g.e1 = std::clamp(eps1,   0.02f, 0.985f);
+        g.e2 = std::clamp(eps2,   0.50f, 0.995f);
+        g.ld1 = std::log(g.d1); g.ld2 = std::log(g.d2);
+        g.log_e1 = std::log(g.e1); g.log_1me1 = std::log(1.0f - g.e1);
+        g.log_e2 = std::log(g.e2); g.log_1me2 = std::log(1.0f - g.e2);
+        g.log_mm = std::log(std::max(0.05f, 1.0f - 2.0f * (g.d1 + g.d2)));
+        return g;
+    }
+};
+
 struct PairHMMParams {
     // 2-component bi-affine gap probabilities (short micro-indels + long domain/loop insertions)
     float delta1 = 0.030f;
@@ -896,18 +912,8 @@ static SparsePost run_biaffine_pair_hmm_checkpointed(
     if (L1 <= 0 || L2 <= 0) return sp;
 
     static constexpr float NEG_INF = -1e30f;
-    float d1 = std::clamp(prm.delta1, 1e-5f, 0.24f);
-    float d2 = std::clamp(prm.delta2, 1e-6f, 0.12f);
-    float e1 = std::clamp(prm.eps1, 0.02f, 0.985f);
-    float e2 = std::clamp(prm.eps2, 0.50f, 0.995f);
-
-    float ld1 = std::log(d1);
-    float ld2 = std::log(d2);
-    float log_e1 = std::log(e1);
-    float log_1me1 = std::log(1.0f - e1);
-    float log_e2 = std::log(e2);
-    float log_1me2 = std::log(1.0f - e2);
-    float log_mm = std::log(std::max(0.05f, 1.0f - 2.0f * (d1 + d2)));
+    const auto gp = ClampedGapParams::from(prm.delta1, prm.delta2, prm.eps1, prm.eps2);
+    const float ld1 = gp.ld1, ld2 = gp.ld2, log_e1 = gp.log_e1, log_1me1 = gp.log_1me1, log_e2 = gp.log_e2, log_1me2 = gp.log_1me2, log_mm = gp.log_mm;
 
     // Helper: row i in [1..L1] covers 1-based columns j in [jlo_1(i), jhi_1(i)]
     auto jlo1 = [&](int i) -> int { return S.jlo[i - 1] + 1; };

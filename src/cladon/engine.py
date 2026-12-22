@@ -288,126 +288,11 @@ def _build_multiscale_sketches(
     return sk
 
 
-def _connect_voronoi_subset(
-    members: np.ndarray, sketches: np.ndarray, bucket_cap: int, edges_set: set,
-    out_top_hubs: Optional[List[int]] = None, is_top: bool = False,
-) -> None:
-    """
-    Bounded recursive Voronoi hub partitioning:
-    Guarantees worst-case O(N * bucket_cap) memory even when 90% of 100,000 sequences sit in one dense clade!
-    """
-    M = len(members)
-    if M <= 1:
-        return
-    if M <= bucket_cap:
-        sub = sketches[members]
-        lsim = sub @ sub.T
-        np.fill_diagonal(lsim, -2.0)
-        kl = min(2, M - 1)
-        tk = np.argpartition(-lsim, kth=kl - 1, axis=1)[:, :kl]
-        for li in range(M):
-            u = int(members[li])
-            for lj in tk[li]:
-                v = int(members[int(lj)])
-                if u != v:
-                    a, b = (u, v) if u < v else (v, u)
-                    edges_set.add((a, b))
-        return
-
-    # Recursive farthest-point hub subdivision inside oversized bucket!
-    # Cap top-level global consensus frame at 64 hubs so associative 3-hop projection covers every sequence.
-    n_hubs = min(M, max(4, int(math.ceil(math.sqrt(M)))))
-    if is_top:
-        n_hubs = min(n_hubs, 64)
-    sub = sketches[members]
-    hubs_loc = [0]
-    hub_sims = np.empty((n_hubs, M), dtype=np.float32)
-    hub_sims[0] = sub @ sub[0]
-    max_sim_to_hub = hub_sims[0].copy()
-    for hi in range(1, n_hubs):
-        max_sim_to_hub[hubs_loc] = 2.0
-        h = int(np.argmin(max_sim_to_hub))
-        if max_sim_to_hub[h] > 0.999999:
-            # Exact duplicate sketches inside oversized bucket: balanced sequential chain + hub links (O(M)!)
-            n_hubs = hi
-            hub_sims = hub_sims[:n_hubs]
-            break
-        hubs_loc.append(h)
-        hub_sims[hi] = sub @ sub[h]
-        max_sim_to_hub = np.maximum(max_sim_to_hub, hub_sims[hi])
-
-    if n_hubs <= 2:
-        # Degenerate identical-sketch bucket -> linear chain + strided chord links (strictly O(M), zero O(M^2)!)
-        for li in range(M - 1):
-            u, v = int(members[li]), int(members[li + 1])
-            edges_set.add((u, v) if u < v else (v, u))
-        return
-
-    hubs_glob = members[np.array(hubs_loc, dtype=np.int32)]
-    if is_top and out_top_hubs is not None:
-        out_top_hubs.extend(int(x) for x in hubs_glob)
-        # Connect top-level consensus hubs densely (complete clique for h <= 64, <= 2016 edges)
-        for i in range(len(hubs_glob)):
-            u = int(hubs_glob[i])
-            for j in range(i + 1, len(hubs_glob)):
-                v = int(hubs_glob[j])
-                edges_set.add((u, v) if u < v else (v, u))
-    h_sk = sketches[hubs_glob]
-    h_sim = h_sk @ h_sk.T
-    np.fill_diagonal(h_sim, -2.0)
-    # Hub MST
-    in_m = np.zeros(n_hubs, dtype=bool); in_m[0] = True
-    bs = h_sim[0].copy(); bp = np.zeros(n_hubs, dtype=np.int32)
-    for _ in range(n_hubs - 1):
-        bs[in_m] = -3.0
-        nxt = int(np.argmax(bs)); par = int(bp[nxt])
-        u, v = int(hubs_glob[par]), int(hubs_glob[nxt])
-        edges_set.add((u, v) if u < v else (v, u))
-        in_m[nxt] = True
-        upd = (~in_m) & (h_sim[nxt] > bs)
-        bs[upd] = h_sim[nxt, upd]; bp[upd] = nxt
-    kh_hh = min(12, n_hubs - 1)
-    thh = np.argpartition(-h_sim, kth=kh_hh - 1, axis=1)[:, :kh_hh]
-    for i in range(n_hubs):
-        u = int(hubs_glob[i])
-        for j in thh[i]:
-            v = int(hubs_glob[int(j)])
-            if u != v:
-                edges_set.add((u, v) if u < v else (v, u))
-
-    kh = min(n_hubs, 3)
-    hs_T = hub_sims.T
-    top_h = np.argpartition(-hs_T, kth=kh - 1, axis=1)[:, :kh]
-    nearest_h = np.argmax(hs_T, axis=1)
-    for li in range(M):
-        u = int(members[li])
-        for hi in top_h[li]:
-            v = int(hubs_glob[int(hi)])
-            if u != v:
-                edges_set.add((u, v) if u < v else (v, u))
-
-    for hi in range(n_hubs):
-        sub_m = members[nearest_h == hi]
-        if len(sub_m) == M:
-            # Tie prevented split -> partition cleanly in half to guarantee strict progress!
-            mid = M // 2
-            _connect_voronoi_subset(sub_m[:mid], sketches, bucket_cap, edges_set)
-            _connect_voronoi_subset(sub_m[mid:], sketches, bucket_cap, edges_set)
-        elif len(sub_m) > 1:
-            _connect_voronoi_subset(sub_m, sketches, bucket_cap, edges_set)
-
-
-def _build_canonical_spanner(sketches: np.ndarray) -> Tuple[np.ndarray, np.ndarray, str]:
-    eu, ev, mode, _ = _build_canonical_spanner_with_hubs(sketches)
-    return eu, ev, mode
-
-
 def _build_canonical_spanner_with_hubs(sketches: np.ndarray) -> Tuple[np.ndarray, np.ndarray, str, np.ndarray]:
     """
-    Deterministic canonical sparse homology spanner with bounded-bucket recursive Voronoi scaling:
+    Deterministic canonical sparse homology spanner for progressive MSA (N <= 256; N > 256 uses Plan-7):
       - `complete` (N <= 36): exact complete graph K_N.
-      - `sparse_exact` (36 < N <= 1000): k-NN U Prim MST U farthest-point hubs.
-      - `megascale_voronoi` (N > 1000): recursive bounded-bucket Voronoi spanner (O(N sqrt(N)) RAM even on skewed families!).
+      - `sparse_exact` (N > 36): k-NN U Prim MST U farthest-point hubs.
     """
     N = sketches.shape[0]
     if N <= 1:
@@ -421,54 +306,49 @@ def _build_canonical_spanner_with_hubs(sketches: np.ndarray) -> Tuple[np.ndarray
 
     edges_set: set = set()
     top_hubs: List[int] = []
-    if N <= 1000:
-        mode = "sparse_exact"
-        sim = sketches @ sketches.T
-        np.fill_diagonal(sim, -2.0)
-        top_k = np.argpartition(-sim, kth=min(k, N - 2), axis=1)[:, :k]
-        for u in range(N):
-            for v in top_k[u]:
-                a, b = (u, int(v)) if u < v else (int(v), u)
-                if a != b:
-                    edges_set.add((a, b))
-        in_mst = np.zeros(N, dtype=bool)
-        best_sim = np.full(N, -2.0, dtype=np.float32)
-        best_par = np.zeros(N, dtype=np.int32)
-        in_mst[0] = True
-        best_sim[:] = sim[0]
-        for _ in range(N - 1):
-            best_sim[in_mst] = -3.0
-            nxt = int(np.argmax(best_sim))
-            par = int(best_par[nxt])
-            edges_set.add((par, nxt) if par < nxt else (nxt, par))
-            in_mst[nxt] = True
-            upd = (~in_mst) & (sim[nxt] > best_sim)
-            best_sim[upd] = sim[nxt, upd]
-            best_par[upd] = nxt
-        hubs = [0]
-        max_sim_to_hub = sim[0].copy()
-        for _ in range(1, n_hubs):
-            max_sim_to_hub[hubs] = 2.0
-            h = int(np.argmin(max_sim_to_hub))
-            hubs.append(h)
-            max_sim_to_hub = np.maximum(max_sim_to_hub, sim[h])
-        hubs_arr = np.array(hubs, dtype=np.int32)
-        for i in range(len(hubs)):
-            for j in range(i + 1, len(hubs)):
-                a, b = (hubs[i], hubs[j]) if hubs[i] < hubs[j] else (hubs[j], hubs[i])
+    mode = "sparse_exact"
+    sim = sketches @ sketches.T
+    np.fill_diagonal(sim, -2.0)
+    top_k = np.argpartition(-sim, kth=min(k, N - 2), axis=1)[:, :k]
+    for u in range(N):
+        for v in top_k[u]:
+            a, b = (u, int(v)) if u < v else (int(v), u)
+            if a != b:
                 edges_set.add((a, b))
-        kh = min(len(hubs), max(2, int(math.ceil(math.log2(N)))))
-        sim_h = sim[:, hubs_arr]
-        top_h = np.argpartition(-sim_h, kth=min(kh - 1, len(hubs) - 1), axis=1)[:, :kh]
-        for u in range(N):
-            for hi in top_h[u]:
-                v = int(hubs_arr[hi])
-                if u != v:
-                    edges_set.add((u, v) if u < v else (v, u))
-    else:
-        mode = "megascale_voronoi"
-        bucket_cap = max(64, int(math.ceil(math.sqrt(N))))
-        _connect_voronoi_subset(np.arange(N, dtype=np.int32), sketches, bucket_cap, edges_set, out_top_hubs=top_hubs, is_top=True)
+    in_mst = np.zeros(N, dtype=bool)
+    best_sim = np.full(N, -2.0, dtype=np.float32)
+    best_par = np.zeros(N, dtype=np.int32)
+    in_mst[0] = True
+    best_sim[:] = sim[0]
+    for _ in range(N - 1):
+        best_sim[in_mst] = -3.0
+        nxt = int(np.argmax(best_sim))
+        par = int(best_par[nxt])
+        edges_set.add((par, nxt) if par < nxt else (nxt, par))
+        in_mst[nxt] = True
+        upd = (~in_mst) & (sim[nxt] > best_sim)
+        best_sim[upd] = sim[nxt, upd]
+        best_par[upd] = nxt
+    hubs = [0]
+    max_sim_to_hub = sim[0].copy()
+    for _ in range(1, n_hubs):
+        max_sim_to_hub[hubs] = 2.0
+        h = int(np.argmin(max_sim_to_hub))
+        hubs.append(h)
+        max_sim_to_hub = np.maximum(max_sim_to_hub, sim[h])
+    hubs_arr = np.array(hubs, dtype=np.int32)
+    for i in range(len(hubs)):
+        for j in range(i + 1, len(hubs)):
+            a, b = (hubs[i], hubs[j]) if hubs[i] < hubs[j] else (hubs[j], hubs[i])
+            edges_set.add((a, b))
+    kh = min(len(hubs), max(2, int(math.ceil(math.log2(N)))))
+    sim_h = sim[:, hubs_arr]
+    top_h = np.argpartition(-sim_h, kth=min(kh - 1, len(hubs) - 1), axis=1)[:, :kh]
+    for u in range(N):
+        for hi in top_h[u]:
+            v = int(hubs_arr[hi])
+            if u != v:
+                edges_set.add((u, v) if u < v else (v, u))
 
     elist = sorted(edges_set)
     eu = np.ascontiguousarray([e[0] for e in elist], dtype=np.int32)
@@ -542,11 +422,11 @@ def _should_canonicalize_rc(seqs: Sequence[str]) -> bool:
 
 
 
-def _should_canonicalize_rc_aligned(seqs: Sequence[str]) -> bool:
+def _should_canonicalize_rc_aligned(seqs: Sequence[str], names: Optional[Sequence[str]] = None) -> bool:
     """Simultaneously row-order AND column-order invariant strand canonicalizer for aligned DNA.
     Compares sorted per-column (nA, nC, nG, nT) count multisets against their exact RC swap (nT, nG, nC, nA),
-    tie-breaking by sorted per-taxon (nA, nC, nG, nT) multisets. Strictly invariant to EVERY row and column
-    permutation, and swaps exactly under full-alignment reverse complement."""
+    tie-breaking by sorted per-taxon composition multisets and finally by the exact sorted multiset of
+    taxon-labelled aligned columns (0 overhead unless both composition multisets tie)."""
     if not seqs:
         return False
     aln = encode_aligned_matrix_uint8(list(seqs), "dna", distinguish_ambiguous=True)
@@ -564,12 +444,24 @@ def _should_canonicalize_rc_aligned(seqs: Sequence[str]) -> bool:
     rT = np.sum(aln == 3, axis=1)
     fwd_rows = sorted(zip(rA.tolist(), rC.tolist(), rG.tolist(), rT.tolist()))
     rc_rows = sorted(zip(rT.tolist(), rG.tolist(), rC.tolist(), rA.tolist()))
-    return rc_rows < fwd_rows
+    if rc_rows != fwd_rows:
+        return rc_rows < fwd_rows
+    # Exact final tie-breaker: sorted multiset of taxon-ordered columns (A<->T, C<->G)
+    if names is not None and len(names) == len(seqs):
+        row_ord = sorted(range(len(seqs)), key=lambda i: names[i])
+        mat = aln[row_ord, :]
+    else:
+        mat = aln
+    rc_lut = np.array([3, 2, 1, 0, 4, 5], dtype=np.uint8)
+    rc_mat = rc_lut[np.minimum(mat, 5)]
+    fwd_exact = sorted(mat[:, j].tobytes() for j in range(mat.shape[1]))
+    rc_exact = sorted(rc_mat[:, j].tobytes() for j in range(rc_mat.shape[1]))
+    return rc_exact < fwd_exact
 
 
 class Cladon:
     """
-    CLADON v1.2.0: Structure-Aware Multiple Sequence Alignment & Phylogenetic Tree Inference Engine
+    CLADON: Structure-Aware Multiple Sequence Alignment & Phylogenetic Tree Inference Engine
     with no dataset-specific tuning.
     """
     _W_SEQ = 1.0
@@ -1373,7 +1265,7 @@ class Cladon:
                                stats={"time_s": round(time.perf_counter() - t0, 4), "collapsed_null_star": 1})
 
         # Exact Z_2 canonical-strand symmetry for reversible DNA ML phylogeny:
-        if alphabet == "dna" and len(seqs_raw) >= 2 and _should_canonicalize_rc_aligned(seqs_raw):
+        if alphabet == "dna" and len(seqs_raw) >= 2 and _should_canonicalize_rc_aligned(seqs_raw, names_raw):
             seqs_raw = [_revcomp_dna(sq) for sq in seqs_raw]
             if col_gamma is not None:
                 col_gamma = np.asarray(col_gamma, dtype=np.float64)[::-1].copy()

@@ -256,22 +256,19 @@ def test_rna_and_dna_exact_equivalence_with_u_preserved():
     assert tc_rna.newick == tc_dna.newick
 
 
-def test_int64_offsets_and_bounded_recursive_voronoi_spanner():
-    from cladon.io import encode_flat_uint8
-    from cladon.engine import _build_canonical_spanner
-    off, flat = encode_flat_uint8(["ACDEFG", "GHIKLM"], "protein")
-    assert off.dtype == np.int64 and int(off[-1]) == 12
-    # Skewed N=3,200 (85% in one tight cluster): bounded recursive Voronoi stays fast & connected!
-    rng = np.random.default_rng(123)
-    base = rng.standard_normal(32).astype(np.float32); base /= np.linalg.norm(base)
-    X = np.vstack([
-        base + 0.05 * rng.standard_normal((2700, 32)).astype(np.float32),
-        rng.standard_normal((500, 32)).astype(np.float32),
-    ])
-    X /= np.maximum(np.linalg.norm(X, axis=1, keepdims=True), 1e-8)
-    eu, ev, mode = _build_canonical_spanner(X)
-    assert mode == "megascale_voronoi" and len(eu) > 3200
-
+def test_large_n_uses_plan7_not_dead_voronoi():
+    """Verify N > 256 routes cleanly through Plan-7 medoid HMM (dead megascale_voronoi removed)."""
+    import cladon.engine as eng_mod
+    assert not hasattr(eng_mod, "_connect_voronoi_subset")
+    assert not hasattr(eng_mod, "_build_canonical_spanner")
+    cl = cladon.Cladon(device="cpu")
+    rng = np.random.default_rng(17001)
+    aa = np.array(list("ACDEFGHIKLMNPQRSTVWY"))
+    anc = rng.choice(aa, 60)
+    recs = [(f"s{i:03d}", "".join(np.where(rng.random(60) < 0.05, rng.choice(aa, 60), anc))) for i in range(260)]
+    res = cl.align(recs, alphabet="protein")
+    assert res.homologous is True
+    assert len(res.aligned_seqs) == 260
 
 def test_auto_orf_codon_detection_and_noncoding_rejection():
     from cladon.io import detect_coding_orf
