@@ -422,14 +422,16 @@ def _should_canonicalize_rc(seqs: Sequence[str]) -> bool:
 
 
 
-def _should_canonicalize_rc_aligned(seqs: Sequence[str], names: Optional[Sequence[str]] = None) -> bool:
+def _should_canonicalize_rc_aligned(
+    seqs: Sequence[str], names: Optional[Sequence[str]] = None, *, distinguish_ambiguous: bool = True
+) -> bool:
     """Simultaneously row-order AND column-order invariant strand canonicalizer for aligned DNA.
     Compares sorted per-column (nA, nC, nG, nT) count multisets against their exact RC swap (nT, nG, nC, nA),
     tie-breaking by sorted per-taxon composition multisets and finally by the exact sorted multiset of
     taxon-labelled aligned columns (0 overhead unless both composition multisets tie)."""
     if not seqs:
         return False
-    aln = encode_aligned_matrix_uint8(list(seqs), "dna", distinguish_ambiguous=True)
+    aln = encode_aligned_matrix_uint8(list(seqs), "dna", distinguish_ambiguous=distinguish_ambiguous)
     cA = np.sum(aln == 0, axis=0)
     cC = np.sum(aln == 1, axis=0)
     cG = np.sum(aln == 2, axis=0)
@@ -1408,16 +1410,20 @@ class Cladon:
             return PhyloResult(newick=star, loglik=0.0, c_hac=1.0, gamma_alpha=float("nan"), homologous=False,
                                stats={"time_s": round(time.perf_counter() - t0, 4), "collapsed_null_star": 1})
 
+        distinguish_ambig = bool(use_indel_model)
+
         # Exact Z_2 canonical-strand symmetry for reversible DNA ML phylogeny:
-        if alphabet == "dna" and len(seqs_raw) >= 2 and _should_canonicalize_rc_aligned(seqs_raw, names_raw):
+        if alphabet == "dna" and len(seqs_raw) >= 2 and _should_canonicalize_rc_aligned(
+            seqs_raw, names_raw, distinguish_ambiguous=distinguish_ambig
+        ):
             seqs_raw = [_revcomp_dna(sq) for sq in seqs_raw]
             if col_gamma is not None:
                 col_gamma = np.asarray(col_gamma, dtype=np.float64)[::-1].copy()
 
         # Simultaneously row-order AND column-order invariant canonical taxon sorting:
         n_tax = len(seqs_raw)
-        aln_tmp = encode_aligned_matrix_uint8(seqs_raw, alphabet, distinguish_ambiguous=True)
-        n_codes = 22 if alphabet == "protein" else 6
+        aln_tmp = encode_aligned_matrix_uint8(seqs_raw, alphabet, distinguish_ambiguous=distinguish_ambig)
+        n_codes = (22 if alphabet == "protein" else 6) if distinguish_ambig else (21 if alphabet == "protein" else 5)
         comp_keys = [tuple(int(c) for c in np.bincount(aln_tmp[i], minlength=n_codes)) for i in range(n_tax)]
         order_comp = sorted(range(n_tax), key=lambda i: (comp_keys[i], names_raw[i]))
         n_anc = min(n_tax, 64)
@@ -1437,7 +1443,7 @@ class Cladon:
 
         is_prot = (alphabet == "protein")
         S_dim = 20 if is_prot else 4
-        aln_u8 = encode_aligned_matrix_uint8(canon_seqs, alphabet, distinguish_ambiguous=True)
+        aln_u8 = encode_aligned_matrix_uint8(canon_seqs, alphabet, distinguish_ambiguous=distinguish_ambig)
 
         # BIC Protein Matrix Candidates (LG, LG+F, WAG, WAG+F, JTT, JTT+F, Q.pfam, Q.pfam+F) vs DNA GTR
         cand_names: List[str] = []
