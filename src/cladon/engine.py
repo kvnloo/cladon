@@ -927,6 +927,150 @@ class Cladon:
             col_gamma = np.empty(M, dtype=np.float32)
             if M > 0 and N > 0:
                 self.lib.cladon_msa_copy_result(_p_i32(aln_pos), _p_f32(col_gamma))
+                if use_plan7 and np.any(col_gamma > 0.0):
+                    # Align every Plan-7 inter-Match / terminal insert bucket up to the progressive sub-MSA scaling
+                    # ceiling (2 <= K_b <= 256, max_bl >= 2), reusing precomputed residue features (zero extra encoder
+                    # passes, unconditional whenever M_match > 0) and left-packing unsupported columns via residue-
+                    # weighted occupancy under Plan-7's match_occ_min and 0.05 consistency floor.
+                    is_m = col_gamma > 0.0
+                    out_p: List[np.ndarray] = []
+                    out_g: List[np.ndarray] = []
+                    c_i = 0
+                    while c_i < M:
+                        if is_m[c_i]:
+                            c_j = c_i + 1
+                            while c_j < M and is_m[c_j]:
+                                c_j += 1
+                            out_p.append(aln_pos[:, c_i:c_j])
+                            out_g.append(col_gamma[c_i:c_j])
+                            c_i = c_j
+                        else:
+                            c_j = c_i + 1
+                            while c_j < M and not is_m[c_j]:
+                                c_j += 1
+                            sub_blk = aln_pos[:, c_i:c_j]
+                            act_u: List[int] = []
+                            spans: List[Tuple[int, int]] = []
+                            max_bl = 0
+                            for u_i in range(N):
+                                vals = sub_blk[u_i][sub_blk[u_i] >= 0]
+                                if len(vals) > 0:
+                                    r0, r1 = int(vals[0]), int(vals[-1]) + 1
+                                    act_u.append(u_i)
+                                    spans.append((r0, r1))
+                                    if r1 - r0 > max_bl:
+                                        max_bl = r1 - r0
+                            K_b = len(act_u)
+                            if 2 <= K_b <= 256 and max_bl >= 2:
+                                b_lens = np.array([r1 - r0 for r0, r1 in spans], dtype=np.int64)
+                                b_off = np.zeros(K_b + 1, dtype=np.int64)
+                                np.cumsum(b_lens, out=b_off[1:])
+                                tot_b = int(b_off[-1])
+                                b_aa = np.empty(tot_b, dtype=np.uint8)
+                                b_q3 = np.empty((tot_b, 20), dtype=np.float32) if q3 is not None else None
+                                b_qp = np.empty((tot_b, 20), dtype=np.float32) if qp is not None else None
+                                b_z32 = np.empty((tot_b, D_emb), dtype=np.float32) if zp_f32 is not None else None
+                                b_z16 = np.empty((tot_b, D_emb), dtype=np.uint16) if zp_f16 is not None else None
+                                sk_dim = A_dim + (D_emb if (b_z32 is not None or b_z16 is not None) else 0)
+                                b_sk = np.zeros((K_b, sk_dim), dtype=np.float32)
+                                for bi, (u_i, (r0, r1)) in enumerate(zip(act_u, spans)):
+                                    g0 = int(offsets[u_i]) + r0
+                                    g1 = int(offsets[u_i]) + r1
+                                    d0 = int(b_off[bi])
+                                    d1 = int(b_off[bi + 1])
+                                    sl_aa = aa_flat[g0:g1]
+                                    b_aa[d0:d1] = sl_aa
+                                    cnt_a = np.bincount(sl_aa[sl_aa < A_dim], minlength=A_dim).astype(np.float32)
+                                    n_a = float(np.linalg.norm(cnt_a))
+                                    if n_a > 1e-8:
+                                        b_sk[bi, :A_dim] = cnt_a / n_a
+                                    if b_q3 is not None:
+                                        b_q3[d0:d1] = q3[g0:g1]
+                                    if b_qp is not None:
+                                        b_qp[d0:d1] = qp[g0:g1]
+                                    if b_z32 is not None:
+                                        sl_z = zp_f32[g0:g1]
+                                        b_z32[d0:d1] = sl_z
+                                        mz = sl_z.mean(axis=0)
+                                        nz = float(np.linalg.norm(mz))
+                                        if nz > 1e-8:
+                                            b_sk[bi, A_dim:] = mz / nz
+                                    elif b_z16 is not None:
+                                        b_z16[d0:d1] = zp_f16[g0:g1]
+                                        sl_z = zp_f16[g0:g1].view(np.float16).astype(np.float32)
+                                        mz = sl_z.mean(axis=0)
+                                        nz = float(np.linalg.norm(mz))
+                                        if nz > 1e-8:
+                                            b_sk[bi, A_dim:] = mz / nz
+                                b_eu, b_ev, _, _ = _build_canonical_spanner_with_hubs(b_sk)
+                                rc_b = self.lib.cladon_run_msa(
+                                    K_b, _p_i64(b_off), _p_u8(b_aa),
+                                    _p_f32(b_q3), _p_f32(b_z32), _p_u16(b_z16), _p_f32(b_qp),
+                                    _p_f32(b_sk), int(b_sk.shape[1]),
+                                    len(b_eu), _p_i32(b_eu), _p_i32(b_ev),
+                                    A_dim,
+                                    _p_f64(pi_seq), _p_f64(ev_seq), _p_f64(U_seq), _p_f64(Uinv_seq),
+                                    _p_f64(pi_3di), _p_f64(ev_3di), _p_f64(U_3di), _p_f64(Uinv_3di),
+                                    D_emb,
+                                    self._RHO_3DI, self._W_SEQ, self._W_3DI if is_prot else 0.0,
+                                    self._W_EMB if is_prot else 0.0, self._W_PSSM if is_prot else 0.0,
+                                    self._CONSISTENCY_ROUNDS, self._REFINE_ROUNDS, 1,
+                                    None, 0,
+                                )
+                                if rc_b == 0:
+                                    sN = ctypes.c_int32(0)
+                                    sM = ctypes.c_int32(0)
+                                    st_b = np.zeros(6, dtype=np.float32)
+                                    self.lib.cladon_msa_get_dims(ctypes.byref(sN), ctypes.byref(sM), _p_f32(st_b))
+                                    sm_v = int(sM.value)
+                                    sp_m = np.empty((K_b, sm_v), dtype=np.int32)
+                                    sg_v = np.empty(sm_v, dtype=np.float32)
+                                    if sm_v > 0:
+                                        self.lib.cladon_msa_copy_result(_p_i32(sp_m), _p_f32(sg_v))
+                                        w_seq = b_lens.astype(np.float64) / float(tot_b)
+                                        occ_cnt = np.sum(sp_m >= 0, axis=0)
+                                        w_occ = w_seq @ (sp_m >= 0).astype(np.float64)
+                                        unsp = (occ_cnt < 2) | (w_occ < match_occ_min) | (sg_v < 0.05)
+                                        if np.any(unsp):
+                                            bp: List[np.ndarray] = []
+                                            ci2 = 0
+                                            while ci2 < sm_v:
+                                                if not unsp[ci2]:
+                                                    cj2 = ci2 + 1
+                                                    while cj2 < sm_v and not unsp[cj2]:
+                                                        cj2 += 1
+                                                    bp.append(sp_m[:, ci2:cj2])
+                                                    ci2 = cj2
+                                                else:
+                                                    cj2 = ci2 + 1
+                                                    while cj2 < sm_v and unsp[cj2]:
+                                                        cj2 += 1
+                                                    sub2 = sp_m[:, ci2:cj2]
+                                                    cnt2 = np.sum(sub2 >= 0, axis=1)
+                                                    w2 = int(cnt2.max())
+                                                    if w2 > 0:
+                                                        pk2 = np.full((K_b, w2), -1, dtype=np.int32)
+                                                        for ui2 in np.where(cnt2 > 0)[0]:
+                                                            v2 = sub2[ui2][sub2[ui2] >= 0]
+                                                            pk2[ui2, :len(v2)] = v2
+                                                        bp.append(pk2)
+                                                    ci2 = cj2
+                                            sp_m = np.concatenate(bp, axis=1) if bp else sp_m[:, :0]
+                                            sm_v = sp_m.shape[1]
+                                    full_b = np.full((N, sm_v), -1, dtype=np.int32)
+                                    for bi, (u_i, (r0, r1)) in enumerate(zip(act_u, spans)):
+                                        row_b = sp_m[bi]
+                                        full_b[u_i] = np.where(row_b >= 0, row_b + r0, -1)
+                                    out_p.append(full_b)
+                                    out_g.append(np.zeros(sm_v, dtype=np.float32))
+                                    c_i = c_j
+                                    continue
+                            out_p.append(sub_blk)
+                            out_g.append(col_gamma[c_i:c_j])
+                            c_i = c_j
+                    aln_pos = np.concatenate(out_p, axis=1)
+                    col_gamma = np.concatenate(out_g, axis=0)
+                    M = aln_pos.shape[1]
 
             unique_aligned: List[str] = []
             for u in range(N):

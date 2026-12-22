@@ -17,6 +17,66 @@ def load_ctmc_tables() -> Dict[str, np.ndarray]:
     return _CTMC_CACHE
 
 
+
+def _det_eigh(A: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Deterministic cyclic Jacobi symmetric eigensolver for small rate matrices (zero BLAS/LAPACK CPU-arch drift)."""
+    n = A.shape[0]
+    a = [[float(A[i, j]) for j in range(n)] for i in range(n)]
+    v = [[1.0 if i == j else 0.0 for j in range(n)] for i in range(n)]
+    for _ in range(80):
+        max_off = 0.0
+        for p in range(n - 1):
+            for q in range(p + 1, n):
+                apq = a[p][q]
+                if abs(apq) > max_off:
+                    max_off = abs(apq)
+                if abs(apq) <= 1e-15:
+                    continue
+                app, aqq = a[p][p], a[q][q]
+                tau = (aqq - app) / (2.0 * apq)
+                t = (1.0 / (tau + (1.0 + tau * tau) ** 0.5)) if tau >= 0.0 else (-1.0 / (-tau + (1.0 + tau * tau) ** 0.5))
+                c = 1.0 / ((1.0 + t * t) ** 0.5)
+                s = t * c
+                a[p][p] = app - t * apq
+                a[q][q] = aqq + t * apq
+                a[p][q] = a[q][p] = 0.0
+                for r in range(n):
+                    if r != p and r != q:
+                        arp, arq = a[r][p], a[r][q]
+                        a[r][p] = a[p][r] = c * arp - s * arq
+                        a[r][q] = a[q][r] = s * arp + c * arq
+                for r in range(n):
+                    vrp, vrq = v[r][p], v[r][q]
+                    v[r][p] = c * vrp - s * vrq
+                    v[r][q] = s * vrp + c * vrq
+        if max_off <= 1e-15:
+            break
+    ev = [a[i][i] for i in range(n)]
+    order = sorted(range(n), key=lambda i: ev[i])
+    ev_out = np.array([ev[i] for i in order], dtype=np.float64)
+    V_out = np.empty((n, n), dtype=np.float64)
+    for j, col in enumerate(order):
+        best_r = max(range(n), key=lambda r: abs(v[r][col]))
+        sgn = -1.0 if v[best_r][col] < 0.0 else 1.0
+        for r in range(n):
+            V_out[r, j] = sgn * v[r][col]
+    return ev_out, V_out
+
+
+def _det_mm(A: np.ndarray, B: np.ndarray) -> np.ndarray:
+    """Deterministic scalar small-matrix multiply (zero OpenBLAS SIMD drift on 4x4/20x20 matrices)."""
+    m, k = A.shape
+    n = B.shape[1]
+    out = np.zeros((m, n), dtype=np.float64)
+    for i in range(m):
+        for j in range(n):
+            s = 0.0
+            for t in range(k):
+                s += float(A[i, t]) * float(B[t, j])
+            out[i, j] = s
+    return out
+
+
 def build_reversible_spectral(R: np.ndarray, pi: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Build exact unit-rate reversible Q = R * diag(pi) and symmetric eigensystem (pi, ev, U, Uinv)."""
     pi = np.asarray(pi, dtype=np.float64).copy()
@@ -32,7 +92,7 @@ def build_reversible_spectral(R: np.ndarray, pi: np.ndarray) -> Tuple[np.ndarray
     isq = 1.0 / sq
     S = (sq[:, None] * Q) * isq[None, :]
     S = 0.5 * (S + S.T)
-    ev, V = np.linalg.eigh(S)
+    ev, V = _det_eigh(S)
     ev = np.minimum(ev, 0.0)
     ev[int(np.argmax(ev))] = 0.0
     U = isq[:, None] * V
@@ -115,9 +175,9 @@ def build_reversible_dna_gtr(
             isq = 1.0 / sq
             Ps = (isq[:, None] * F) * isq[None, :]
             Ps = 0.5 * (Ps + Ps.T)
-            ev, V = np.linalg.eigh(Ps)
+            ev, V = _det_eigh(Ps)
             ev = np.clip(ev, 0.05, 1.0)
-            logPs = (V * np.log(ev)[None, :]) @ V.T
+            logPs = _det_mm(V * np.log(ev)[None, :], V.T)
             Q_raw = (isq[:, None] * logPs) * sq[None, :]
             R = Q_raw / np.maximum(p_marg[None, :], 1e-8)
             R = 0.5 * (R + R.T)

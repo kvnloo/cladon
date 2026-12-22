@@ -319,13 +319,21 @@ template<int S> struct Model {
                 for (int j = 0; j < S; ++j) y[i * S + j] += v[i * S + k] * c[k * S + j];
         array<double, S> e;
         for (int i = 0; i < S; ++i) e[i] = std::exp(l[i] * t);
+        Mat<S> F;
+        for (int i = 0; i < S; ++i) {
+            F[i * S + i] = t * e[i];
+            for (int j = 0; j < i; ++j) {
+                const double delta = std::abs(l[i] - l[j]);
+                const double top = e[l[i] < l[j] ? j : i];
+                const double f = (delta == 0.0) ? (t * e[i]) : (-top * std::expm1(-delta * t) / delta);
+                F[i * S + j] = F[j * S + i] = f;
+            }
+        }
         for (int i = 0; i < S; ++i) {
             for (int j = 0; j < S; ++j) {
                 double a = 0.0;
                 for (int k = 0; k < S; ++k) a += y[i * S + k] * v[j * S + k];
-                const double hi = std::max(l[i], l[j]), delta = std::abs(l[i] - l[j]);
-                const double f = (delta == 0.0) ? (t * e[i]) : (-std::exp(hi * t) * std::expm1(-delta * t) / delta);
-                z[i * S + j] = a * f;
+                z[i * S + j] = a * F[i * S + j];
             }
         }
         y.fill(0.0);
@@ -541,30 +549,311 @@ template<int S> inline double combine_root_rates(
     return ll;
 }
 
+// Column-transposed outer product: preserves exact reference lane/group summation order without reassociation.
+template<int S> struct Columns {
+    static_assert(S % LANES == 0);
+    static constexpr int strips = S / LANES;
+    using State = Conditional<S>;
+    struct Block { V data[K][LANES][strips]; };
+
+    static Block transpose(const State& x) {
+        Block b;
+        for (int h = 0; h < strips; ++h)
+            for (int k = 0; k < K; ++k)
+                for (int l = 0; l < LANES; ++l)
+                    for (int v = 0; v < LANES; ++v)
+                        b.data[k][l][h][v] = x.f[h * LANES + v][k][l];
+        return b;
+    }
+    static void row(const Block& b, const Values& w, double* dst) {
+        for (int h = 0; h < strips; ++h) {
+            V c{};
+            for (int l = 0; l < LANES; ++l) {
+                V z{};
+                for (int k = 0; k < K; ++k) z += w[k][l] * b.data[k][l][h];
+                c += z;
+            }
+            for (int v = 0; v < LANES; ++v) dst[h * LANES + v] += c[v];
+        }
+    }
+    static void outer(const State& x, const State& y, const Values& inv, double* dst) {
+        Block b = transpose(x);
+        for (int i = 0; i < S; ++i) {
+            Values w;
+            for (int k = 0; k < K; ++k) w[k] = inv[k] * y.f[i][k];
+            row(b, w, dst + (size_t)i * S);
+        }
+    }
+};
+
+// Linear BFS sibling program for the ordered rate-packet gradient sweep.
+struct WirePlan {
+    struct Node { int vertex, edge, first, slot; };
+    vector<Node> step;
+    vector<int> forks;
+
+    void build_linear(const Graph& g) {
+        step.resize((size_t)g.E + 1);
+        forks.clear();
+        forks.reserve((size_t)std::max(0, g.n - 2));
+        int cursor = 2;
+        for (int i = 0; i <= g.E; ++i) {
+            const int d = g.order[g.E - i], u = g.src[d];
+            step[i] = {u, d / 2, -1, i};
+            if (u < g.n) continue;
+            step[i].first = cursor;
+            forks.push_back(i);
+            require(cursor < g.E && g.order[g.E - cursor] == g.child[d][0] &&
+                    g.order[g.E - cursor - 1] == g.child[d][1], "invalid sibling program");
+            cursor += 2;
+        }
+        require(cursor == g.E + 1 && step[0].vertex == g.src[0] && step[1].vertex == g.src[1], "invalid bridge program");
+    }
+    static inline int arrival(int i) { return i < 2 ? (i ^ 1) : i; }
+};
+
+// Compact 9-byte tile encoding for a single observed leaf or wildcard (ordered row sum, not 1.0).
+template<int S> struct TipCodes {
+    static_assert(TILE <= 8 && S <= 32);
+    using State = Conditional<S>;
+    array<unsigned char, TILE> index{};
+    unsigned char visible = 0;
+    static constexpr unsigned all = (1u << TILE) - 1u;
+
+    void read(const uint8_t* source, int count) {
+        unsigned present = 0;
+        for (int j = 0; j < TILE; ++j) {
+            const unsigned code = (j < count) ? (unsigned)source[j] : (unsigned)S;
+            if (code < (unsigned)S) present |= (1u << j);
+            index[j] = (code < (unsigned)S) ? static_cast<unsigned char>(code) : (unsigned char)0;
+        }
+        visible = static_cast<unsigned char>(present);
+    }
+    void raw(State& out) const {
+        for (int i = 0; i < S; ++i)
+            for (int j = 0; j < TILE; ++j)
+                out.f[i][j / LANES][j % LANES] = double(index[j] == i || !((visible >> j) & 1u));
+    }
+    void project(State& out, const Mat<S>& trans) const {
+        for (int i = 0; i < S; ++i) {
+            const double* row = trans.data() + (size_t)i * S;
+            double sum = 0.0;
+            if (visible != all) for (int h = 0; h < S; ++h) sum += row[h];
+            for (int j = 0; j < TILE; ++j)
+                out.f[i][j / LANES][j % LANES] = ((visible >> j) & 1u) ? (0.0 + row[index[j]]) : sum;
+        }
+    }
+};
+
+// Rate-independent reverse leaf contraction over observed states only (exact IEEE-754 order).
+template<int S> struct RowPlan {
+    static_assert(TILE <= 8 && S <= 32);
+    using State = Conditional<S>;
+    using Tip = TipCodes<S>;
+    static constexpr int strips = S / LANES;
+    array<unsigned, TILE> offset{};
+    array<unsigned, S> visits{};
+    Values freq{};
+    unsigned states = 0, live = 0;
+
+    RowPlan(const Tip& t, const array<double, S>& pi, unsigned gate) : live(gate & t.visible) {
+        for (int j = 0; j < TILE; ++j) {
+            unsigned i = t.index[j];
+            offset[j] = i * (unsigned)S;
+            freq[j / LANES][j % LANES] = pi[i];
+            if ((live >> j) & 1u) { visits[i] |= (1u << j); states |= (1u << i); }
+        }
+    }
+    Values denominator(const State& x, const Mat<S>& trans) const {
+        State coefficients;
+        for (int k = 0; k < K; ++k)
+            for (int l = 0; l < LANES; ++l) {
+                const double* p = trans.data() + offset[k * LANES + l];
+                for (int j = 0; j < S; ++j) coefficients.f[j][k][l] = p[j];
+            }
+        Values z{};
+        for (int j = 0; j < S; ++j)
+            for (int k = 0; k < K; ++k) z[k] += coefficients.f[j][k] * x.f[j][k];
+        for (int k = 0; k < K; ++k) z[k] = freq[k] * z[k];
+        return z;
+    }
+    static Values guard(const Values& den, const Values& post, unsigned gate) {
+        Values inv{};
+        for (int k = 0; k < K; ++k)
+            for (int l = 0; l < LANES; ++l) {
+                const double d = den[k][l], p = post[k][l];
+                if (((gate >> (k * LANES + l)) & 1u) && d > 0.0 && p > 0.0) inv[k][l] = p / d;
+            }
+        return inv;
+    }
+    void deposit(const State& x, const Values& inv, double* dst) const {
+        const auto b = Columns<S>::transpose(x);
+        for (unsigned next = states; next; next &= next - 1) {
+            const int i = std::countr_zero(next);
+            const unsigned positions = visits[i];
+            unsigned lanes = 0;
+            for (int k = 0; k < K; ++k) lanes |= positions >> (k * LANES);
+            V c[strips]{};
+            for (unsigned a = lanes & ((1u << LANES) - 1u); a; a &= a - 1) {
+                const int l = std::countr_zero(a);
+                V z[strips]{};
+                for (int k = 0; k < K; ++k)
+                    if ((positions >> (k * LANES + l)) & 1u)
+                        for (int h = 0; h < strips; ++h) z[h] += inv[k][l] * b.data[k][l][h];
+                for (int h = 0; h < strips; ++h) c[h] += z[h];
+            }
+            for (int h = 0; h < strips; ++h)
+                for (int j = 0; j < LANES; ++j) dst[(size_t)i * S + h * LANES + j] += c[h][j];
+        }
+    }
+    void update(const State& x, const Mat<S>& trans, const Values& post, double* dest) const {
+        if (live) deposit(x, guard(denominator(x, trans), post, live), dest);
+    }
+};
+
+// Light-child-first work partition with O(log N) cut-boundary snapshots and disjoint edge-row ownership.
+struct WindowPlan : WirePlan {
+    struct Path { int parent, child, src, dst; };
+    vector<int> cut;
+    vector<vector<int>> jobs;
+    vector<Path> steps;
+    int memo = 0, interfaces = 0, slots = 0, built_workers = 0;
+
+    template<int S>
+    void make_balanced_compact(const Graph& g, int workers) {
+        require(workers > 0, "no active worker");
+        build_linear(g);
+        memo = interfaces = slots = 0;
+        built_workers = workers;
+        steps.clear();
+        jobs.assign((size_t)workers, {});
+        cut.assign(step.size(), -1);
+        for (int i = 0; i <= g.E; ++i)
+            step[i].slot = (i < 2 || step[i].first >= 0) ? slots++ : -1;
+        vector<uint64_t> each(step.size(), 0), tree(step.size(), 0);
+        for (auto j = forks.rbegin(); j != forks.rend(); ++j) {
+            const int a = step[*j].first;
+            auto rows = [&](int c) -> uint64_t { return step[c].first >= 0 ? (uint64_t)(2 * S) : (uint64_t)(1 + std::min(TILE, S)); };
+            each[*j] = rows(a) + rows(a + 1);
+            tree[*j] = each[*j] + tree[a] + tree[a + 1];
+        }
+        const uint64_t total = tree[0] + tree[1];
+        require(total > 0 && total <= std::numeric_limits<uint64_t>::max() / (2ULL * (uint64_t)workers),
+                "index product overflow");
+        vector<int> parent(step.size(), -1), pre, stack{1, 0}, home(step.size(), -1);
+        uint64_t past = 0;
+        while (!stack.empty()) {
+            int i = stack.back(); stack.pop_back();
+            if (!each[i]) continue;
+            const int t = (int)(((past + past + each[i]) * (uint64_t)workers) / (total + total));
+            if (i >= 2 && home[parent[i]] != t) cut[i] = interfaces++;
+            home[i] = t; past += each[i]; pre.push_back(i); jobs[t].push_back(i);
+            const int j = step[i].first;
+            parent[j] = parent[j + 1] = i;
+            const bool flip = tree[j] > tree[j + 1];
+            stack.push_back(j + int(!flip));
+            stack.push_back(j + int(flip));
+        }
+        require(past == total, "missing pair");
+        vector<unsigned char> carry(step.size(), 0);
+        for (auto it = pre.rbegin(); it != pre.rend(); ++it) {
+            const int i = *it;
+            if (i < 2) continue;
+            if (cut[i] >= 0 || carry[i]) carry[i] = carry[parent[i]] = 1;
+        }
+        vector<int> place(step.size(), 0);
+        for (int i : pre) {
+            if (i < 2 || !carry[i]) continue;
+            const int p = parent[i], j = step[p].first;
+            const bool light = (j + int(tree[j] > tree[j + 1]) == i);
+            const int h = place[p] + int(carry[i ^ 1] && light);
+            place[i] = h;
+            memo = std::max(memo, h + 1);
+            steps.push_back({p, i, p < 2 ? -1 : place[p], h});
+        }
+        const int bits = (int)std::bit_width(total);
+        require(memo <= bits && (uint64_t)interfaces <= (uint64_t)bits * (uint64_t)(workers - 1), "oversize cut");
+    }
+    static inline int span(int width, int team, int tiles) {
+        return std::min(tiles, ((team - 1) / width + 1) * width);
+    }
+};
+
+// Storage-only layout choice (identical binary64 outputs on both arms):
+// use per-worker output images only when (a) per-fork word ratio favors images (2*S <= width*TILE),
+// (b) a single worker image fits within an 8 MiB L3 slice, and (c) total team images fit within 48 MiB.
+inline bool handoff_image(int states, int width, int E, int workers) {
+    if (2 * (int64_t)states > (int64_t)width * TILE) return false;
+    const size_t img_bytes = (size_t)E * (size_t)RATES * (size_t)states * (size_t)states * sizeof(double);
+    return img_bytes <= (8ULL << 20) && (size_t)std::max(1, workers) * img_bytes <= (48ULL << 20);
+}
+
 template<int S> struct Pruner {
     using State = Conditional<S>;
     using DM = Data<S>;
     const DM& data;
     using RootRates = array<Values, RATES>;
-    struct RootData { RootRates post{}, shift{}; };
+    struct alignas(64) RootData { RootRates post{}, shift{}; };
     Graph g;
     LivePlan live_plan;
+    WirePlan cached_wire;
+    WindowPlan cached_win;
+    vector<int> topo_u, topo_v;
+    bool wire_valid = false, win_valid = false;
     vector<Mat<S>> P;
     vector<double> total;
     int calls = 0, forward_calls = 0;
 
+    static constexpr int pitch = RATES * S * S;
+    using Plan = WindowPlan;
+    using Tip = TipCodes<S>;
+    using Bundle = array<State, RATES>;
+    using Sum = array<double, pitch>;
+    struct Crossing { Bundle up, down; };
+    struct Panel {
+        vector<Bundle> slot, memo;
+        vector<Crossing> crossing;
+        vector<Tip> tip;
+        vector<uint8_t> below, above;
+        RootData root;
+        Sum bridge{};
+        void prepare(const WirePlan& p, int n, int slots_cnt, int memo_cnt, int iface_cnt) {
+            slot.resize((size_t)slots_cnt);
+            memo.resize((size_t)memo_cnt);
+            crossing.resize((size_t)iface_cnt);
+            tip.resize((size_t)n);
+            below.resize(p.step.size());
+            above.resize(p.step.size());
+        }
+        State& at(const WirePlan& p, int i, int r) { return slot[(size_t)p.step[i].slot][r]; }
+    };
+    vector<Panel> workspace;
+    void release_panels() { vector<Panel>{}.swap(workspace); }
+
     explicit Pruner(const DM& d) : data(d) {}
 
     void matrices(const Tree& t, const Model<S>& m) {
-        g.reset(t);
-        live_plan = LivePlan(g);
+        bool same_topo = ((int)t.edges.size() == (int)topo_u.size() && g.E == (int)t.edges.size());
+        if (same_topo) {
+            for (int e = 0; e < g.E; ++e) {
+                if (t.edges[e].u != topo_u[e] || t.edges[e].v != topo_v[e]) { same_topo = false; break; }
+            }
+        }
+        if (!same_topo) {
+            g.reset(t);
+            live_plan = LivePlan(g);
+            topo_u.resize((size_t)g.E);
+            topo_v.resize((size_t)g.E);
+            for (int e = 0; e < g.E; ++e) { topo_u[e] = t.edges[e].u; topo_v[e] = t.edges[e].v; }
+            wire_valid = false;
+            win_valid = false;
+        }
         P.resize((size_t)g.E * RATES);
         #pragma omp parallel for schedule(static)
         for (int e = 0; e < g.E; ++e) {
             for (int r = 0; r < RATES; ++r) {
                 double* dst = P[(size_t)e * RATES + r].data();
                 m.eig.template transition_P_fixed<S>(m.rate[r] * t.edges[e].length, dst);
-                // Guard tiny negative eigendecomposition roundoff (prevents negative transition probabilities)
                 for (int i = 0; i < S; ++i) {
                     double rs = 0.0;
                     for (int j = 0; j < S; ++j) {
@@ -582,11 +871,9 @@ template<int S> struct Pruner {
 
     struct Buffer {
         vector<State> tip, a;
-        vector<Values> present, observed;
         array<Values, RATES> post, shift;
-        vector<double> cov;
-        Buffer(int n, int E, bool grad)
-            : tip(n), a((size_t)2 * E * RATES), present(n), observed(2 * E), cov(grad ? (size_t)E * RATES * S * S : 0) {}
+        Buffer(int n, int E, bool = false)
+            : tip((size_t)n), a((size_t)2 * (size_t)E * RATES) {}
         void encode(const DM& d, int start) {
             for (int i = 0; i < d.n; ++i) {
                 for (int k = 0; k < K; ++k) {
@@ -594,7 +881,6 @@ template<int S> struct Pruner {
                     for (int l = 0; l < LANES; ++l) {
                         int j = start + k * LANES + l;
                         mask[l] = (j < d.p) ? d.get(i, j) : DM::full;
-                        present[i][k][l] = (mask[l] != DM::full) ? 1.0 : 0.0;
                     }
                     for (int s = 0; s < S; ++s) {
                         V r{};
@@ -609,17 +895,6 @@ template<int S> struct Pruner {
     static inline const State& message(const Buffer& b, const Graph& g, State* a, int d, State& tmp) {
         if (g.src[d] < g.n) return b.tip[g.src[d]];
         auto [i, j] = g.child[d]; tmp.prod(a[i], a[j]); return tmp;
-    }
-
-    void visibility(Buffer& b) const {
-        for (int d : g.order) {
-            int u = g.src[d];
-            if (u < g.n) b.observed[d] = b.present[u];
-            else {
-                auto [x, y] = g.child[d];
-                for (int k = 0; k < K; ++k) b.observed[d][k] = vmax(b.observed[x][k], b.observed[y][k]);
-            }
-        }
     }
 
     double live_root(const LivePlan& plan, State* loc, RootData& b, const Model<S>& m, int start) const {
@@ -645,12 +920,12 @@ template<int S> struct Pruner {
 
     double roots(const Model<S>& model, vector<RootRates>* received = nullptr) const {
         int tiles = (data.p + TILE - 1) / TILE;
-        vector<double> contributions(tiles, 0.0);
-        if (received) received->resize(tiles);
+        vector<double> contributions((size_t)tiles, 0.0);
+        if (received) received->resize((size_t)tiles);
         #pragma omp parallel
         {
             RootData b;
-            vector<State> slots(live_plan.slots);
+            vector<State> slots((size_t)live_plan.slots);
             #pragma omp for schedule(static)
             for (int j = 0; j < tiles; ++j) {
                 contributions[j] = live_root(live_plan, slots.data(), b, model, TILE * j);
@@ -685,41 +960,305 @@ template<int S> struct Pruner {
         return combine_root_rates(b.post, b.shift, data, start);
     }
 
-    void outward(Buffer& b, const Model<S>& m) const {
-        int E = g.E;
-        visibility(b);
-        for (int r = 0; r < RATES; ++r) {
-            State* a = &b.a[(size_t)2 * E * r];
-            for (int j = E; j < 2 * E; ++j) {
-                int d = g.order[j]; int id = (d / 2) * RATES + r;
-                State tmpx, tmpy;
-                const State& x = message(b, g, a, d, tmpx);
-                const State& y = message(b, g, a, d ^ 1, tmpy);
-                a[d].project(P[id], x);
-                Values denom = a[d].dot(y, m.pi);
-                Values inv{};
-                // guard 0/0 dead-rate division cleanly!
-                for (int k = 0; k < K; ++k) {
-                    for (int l = 0; l < LANES; ++l) {
-                        double dm = denom[k][l];
-                        double pr = b.post[r][k][l];
-                        inv[k][l] = (dm > 0.0 && pr > 0.0) ? ((b.observed[d][k][l] * b.observed[d ^ 1][k][l] * pr) / dm) : 0.0;
-                    }
+    template<bool Compact> struct Sweep {
+        Pruner& op;
+        const DM& data;
+        const Graph& g;
+        const vector<Mat<S>>& P;
+        vector<double>& total;
+        vector<Panel>& state;
+        explicit Sweep(Pruner& q) : op(q), data(q.data), g(q.g), P(q.P), total(q.total), state(q.workspace) {}
+
+        const State& input(Panel& w, const WirePlan& p, int i, int r, State& tmp, Values* shift) const {
+            if constexpr (Compact) {
+                const auto a = p.step[i];
+                if (a.slot < 0) {
+                    w.tip[a.vertex].project(tmp, P[(size_t)a.edge * RATES + r]);
+                    tmp.scale(shift);
+                    return tmp;
                 }
-                double* dest = &b.cov[(size_t)id * S * S];
-                for (int i = 0; i < S; ++i) {
-                    Values wi;
-                    for (int k = 0; k < K; ++k) wi[k] = inv[k] * y.f[i][k];
-                    for (int j0 = 0; j0 < S; ++j0) {
-                        V c{};
-                        for (int k = 0; k < K; ++k) c += wi[k] * x.f[j0][k];
-                        dest[i * S + j0] = hsum(c);
-                    }
-                }
-                a[d].scale(nullptr);
+            }
+            return w.at(p, i, r);
+        }
+        void raw(Panel& w, const WirePlan& p, State& z, int i, int r, Values* shift = nullptr) const {
+            const auto a = p.step[i];
+            if (a.first < 0) w.tip[a.vertex].raw(z);
+            else {
+                State x, y;
+                const State& s = input(w, p, a.first, r, x, shift);
+                const State& t = input(w, p, a.first + 1, r, y, shift);
+                z.prod(s, t);
             }
         }
-    }
+        void produce(Panel& w, const WirePlan& p, int i, int start) const {
+            const auto a = p.step[i];
+            if (a.first < 0) {
+                auto& code = w.tip[a.vertex];
+                code.read(data.obs.data() + (size_t)a.vertex * data.p + start, std::min(TILE, data.p - start));
+                w.below[i] = code.visible;
+                if constexpr (Compact) if (a.slot < 0) return;
+            } else {
+                w.below[i] = w.below[a.first] | w.below[a.first + 1];
+            }
+            if (i == 0) return;
+            const auto* t = P.data() + (size_t)a.edge * RATES;
+            for (int r = 0; r < RATES; ++r) {
+                State& z = w.at(p, i, r);
+                Values* shift = &w.root.shift[r];
+                if (a.first < 0) w.tip[a.vertex].project(z, t[r]);
+                else { State tmp; raw(w, p, tmp, i, r, shift); z.project(t[r], tmp); }
+                z.scale(shift);
+            }
+        }
+        static void joint(const State& x, const State& y, const State& z, const Model<S>& m,
+                          const Values& post, unsigned gate, double* target) {
+            const auto inv = RowPlan<S>::guard(z.dot(y, m.pi), post, gate);
+            Columns<S>::outer(x, y, inv, target);
+        }
+        void consume(Panel& w, const Plan& p, const Bundle& x, int i, unsigned outside,
+                     const Model<S>& m, double* dst) const {
+            if (!w.below[i]) return;
+            const auto a = p.step[i];
+            const auto* t = P.data() + (size_t)a.edge * RATES;
+            const unsigned gate = w.below[i] & outside;
+            if (a.first < 0) {
+                const RowPlan<S> plan(w.tip[a.vertex], m.pi, gate);
+                for (int r = 0; r < RATES; ++r) plan.update(x[r], t[r], w.root.post[r], dst + (size_t)r * S * S);
+                return;
+            }
+            if constexpr (Compact) {
+                const int token = p.cut[i];
+                if (token >= 0) {
+                    const auto& saved = w.crossing[(size_t)token];
+                    if (gate)
+                        for (int r = 0; r < RATES; ++r)
+                            joint(x[r], saved.down[r], saved.up[r], m, w.root.post[r], gate, dst + (size_t)r * S * S);
+                    return;
+                }
+            }
+            w.above[i] = static_cast<uint8_t>(outside);
+            for (int r = 0; r < RATES; ++r) {
+                State& z = w.at(p, WirePlan::arrival(i), r);
+                z.project(t[r], x[r]);
+                if (gate) {
+                    State y; raw(w, p, y, i, r);
+                    joint(x[r], y, z, m, w.root.post[r], gate, dst + (size_t)r * S * S);
+                }
+                z.scale(nullptr);
+            }
+        }
+        void consume_linear(Panel& w, const WirePlan& p, const Bundle& x, int i, unsigned outside,
+                            const Model<S>& m, double* dst) const {
+            if (!w.below[i]) return;
+            const auto a = p.step[i];
+            const auto* t = P.data() + (size_t)a.edge * RATES;
+            const unsigned gate = w.below[i] & outside;
+            if (a.first < 0) {
+                const RowPlan<S> plan(w.tip[a.vertex], m.pi, gate);
+                for (int r = 0; r < RATES; ++r) plan.update(x[r], t[r], w.root.post[r], dst + (size_t)r * S * S);
+                return;
+            }
+            w.above[i] = static_cast<uint8_t>(outside);
+            for (int r = 0; r < RATES; ++r) {
+                State& z = w.at(p, WirePlan::arrival(i), r);
+                z.project(t[r], x[r]);
+                if (gate) {
+                    State y; raw(w, p, y, i, r);
+                    joint(x[r], y, z, m, w.root.post[r], gate, dst + (size_t)r * S * S);
+                }
+                z.scale(nullptr);
+            }
+        }
+        void trace(Panel& w, const Plan& p) const {
+            for (auto [u, v, read, put] : p.steps) {
+                if (!w.below[v]) continue;
+                const int cut = p.cut[v];
+                const auto a = p.step[v];
+                const auto* matrix = P.data() + (size_t)a.edge * RATES;
+                w.above[v] = w.above[u] | w.below[v ^ 1];
+                for (int r = 0; r < RATES; ++r) {
+                    State tmp, x;
+                    const auto& in = (read < 0) ? w.at(p, WirePlan::arrival(u), r) : w.memo[(size_t)read][r];
+                    x.prod(in, input(w, p, v ^ 1, r, tmp, nullptr));
+                    auto& projection = w.memo[(size_t)put][r];
+                    projection.project(matrix[r], x);
+                    if (cut >= 0) {
+                        auto& e = w.crossing[(size_t)cut];
+                        e.up[r] = projection;
+                        if (w.below[v] & w.above[v]) raw(w, p, e.down[r], v, r);
+                    }
+                    projection.scale(nullptr);
+                }
+            }
+        }
+        double rootward_linear(Panel& w, const WirePlan& p, int start, const Model<S>& m, double* bridge) const {
+            w.root.shift = {};
+            for (int i = g.E; i >= 0; --i) produce(w, p, i, start);
+            Bundle x;
+            for (int r = 0; r < RATES; ++r) {
+                raw(w, p, x[r], 0, r, &w.root.shift[r]);
+                w.root.post[r] = w.at(p, 1, r).dot(x[r], m.pi);
+            }
+            double score = combine_root_rates(w.root.post, w.root.shift, data, start);
+            w.above[0] = w.below[1];
+            consume_linear(w, p, x, 1, w.below[0], m, bridge);
+            return score;
+        }
+        double rootward_compact(Panel& w, const Plan& p, int start, const Model<S>& m, double* bridge) const {
+            w.root.shift = {};
+            for (int i = g.E; i >= 0; --i) produce(w, p, i, start);
+            Bundle x;
+            for (int r = 0; r < RATES; ++r) {
+                raw(w, p, x[r], 0, r, &w.root.shift[r]);
+                w.root.post[r] = w.at(p, 1, r).dot(x[r], m.pi);
+            }
+            double score = combine_root_rates(w.root.post, w.root.shift, data, start);
+            w.above[0] = w.below[1];
+            consume(w, p, x, 1, w.below[0], m, bridge);
+            trace(w, p);
+            return score;
+        }
+        void visit_linear(Panel& w, const WirePlan& p, int i, const Model<S>& m, double* a, double* b) const {
+            if (!w.below[i]) return;
+            const int j = p.step[i].first;
+            Bundle x, y;
+            for (int r = 0; r < RATES; ++r) {
+                const State& arr = w.at(p, WirePlan::arrival(i), r);
+                x[r].prod(arr, w.at(p, j + 1, r));
+                y[r].prod(arr, w.at(p, j, r));
+            }
+            consume_linear(w, p, x, j, w.above[i] | w.below[j + 1], m, a);
+            consume_linear(w, p, y, j + 1, w.above[i] | w.below[j], m, b);
+        }
+        void visit_compact(Panel& w, const Plan& p, int i, const Model<S>& m, double* a, double* b) const {
+            if (!w.below[i]) return;
+            const int j = p.step[i].first;
+            Bundle x, y;
+            for (int r = 0; r < RATES; ++r) {
+                State u, q;
+                const State* arr = &w.at(p, WirePlan::arrival(i), r);
+                if (int mark = p.cut[i]; mark >= 0) {
+                    u = w.crossing[(size_t)mark].up[r];
+                    u.scale(nullptr);
+                    arr = &u;
+                }
+                x[r].prod(*arr, input(w, p, j + 1, r, q, nullptr));
+                y[r].prod(*arr, input(w, p, j, r, q, nullptr));
+            }
+            consume(w, p, x, j, w.above[i] | w.below[j + 1], m, a);
+            consume(w, p, y, j + 1, w.above[i] | w.below[j], m, b);
+        }
+        static inline void append(double* a, const Sum& z) {
+            for (int j = 0; j < pitch; ++j) a[j] += z[j];
+        }
+        void merge_tip(int count, int width) {
+            for (int j = 0; j < count; j += width) {
+                const int end = std::min(count, j + width);
+                if (j + 1 == end) append(total.data(), state[j].bridge);
+                else {
+                    Sum z{};
+                    for (int c = j; c < end; ++c) append(z.data(), state[c].bridge);
+                    append(total.data(), z);
+                }
+            }
+        }
+        void reduce_pair(const Plan& p, int i, const Model<S>& m, int count, int first, int width) {
+            const int h = p.step[i].first;
+            double* a = total.data() + (size_t)p.step[h].edge * pitch;
+            double* b = total.data() + (size_t)p.step[h + 1].edge * pitch;
+            for (int j = 0; j < count; j += width) {
+                const int end = std::min(count, j + width);
+                if (j + 1 == end || first + j == 0) {
+                    for (int c = j; c < end; ++c) visit_compact(state[c], p, i, m, a, b);
+                } else {
+                    Sum x{}, y{};
+                    for (int c = j; c < end; ++c) visit_compact(state[c], p, i, m, x.data(), y.data());
+                    append(a, x); append(b, y);
+                }
+            }
+        }
+        void images(vector<double>& L, const Model<S>& m, int width) {
+            const int tiles = (int)L.size(), blocks = (tiles + width - 1) / width;
+            if (!op.wire_valid) { op.cached_wire.build_linear(g); op.wire_valid = true; }
+            const WirePlan& p = op.cached_wire;
+            const int slots_cnt = (int)p.step.size();
+            #ifdef _OPENMP
+            const int request = std::min(blocks, omp_get_max_threads());
+            #else
+            const int request = 1;
+            #endif
+            state.resize((size_t)request);
+            #ifdef _OPENMP
+            #pragma omp parallel num_threads(request)
+            #endif
+            {
+                #ifdef _OPENMP
+                const int worker = omp_get_thread_num();
+                #else
+                const int worker = 0;
+                #endif
+                auto& w = state[(size_t)worker];
+                w.prepare(p, g.n, slots_cnt, 0, 0);
+                // Local per-worker image buffer: freed immediately when images() exits (zero Panel retention!)
+                vector<double> image;
+                #pragma omp for schedule(static, 1) ordered
+                for (int b = 0; b < blocks; ++b) {
+                    if (b) image.assign(total.size(), 0.0);
+                    double* target = b ? image.data() : total.data();
+                    for (int j = b * width; j < std::min(tiles, (b + 1) * width); ++j) {
+                        L[j] = rootward_linear(w, p, j * TILE, m, target);
+                        for (int i : p.forks) {
+                            const int h = p.step[i].first;
+                            visit_linear(w, p, i, m, target + (size_t)p.step[h].edge * pitch,
+                                         target + (size_t)p.step[h + 1].edge * pitch);
+                        }
+                    }
+                    #pragma omp ordered
+                    { if (b) for (size_t j = 0; j < total.size(); ++j) total[j] += image[j]; }
+                }
+            }
+        }
+        void messages(vector<double>& L, const Model<S>& m, int width) {
+            const int tiles = (int)L.size();
+            #ifdef _OPENMP
+            const int request = std::min(tiles, omp_get_max_threads());
+            #else
+            const int request = 1;
+            #endif
+            // Build/reuse cached WindowPlan BEFORE #pragma omp parallel (zero require() inside OMP!)
+            if (!op.win_valid || op.cached_win.built_workers != request) {
+                op.cached_win.template make_balanced_compact<S>(g, request);
+                op.win_valid = true;
+            }
+            const Plan& p = op.cached_win;
+            const int span = Plan::span(width, request, tiles);
+            state.resize((size_t)span);
+            #ifdef _OPENMP
+            #pragma omp parallel num_threads(request)
+            #endif
+            {
+                #ifdef _OPENMP
+                const int worker = omp_get_thread_num(), team = omp_get_num_threads();
+                #else
+                const int worker = 0, team = 1;
+                #endif
+                for (int first = 0; first < tiles; first += span) {
+                    const int count = std::min(span, tiles - first);
+                    #pragma omp for schedule(static)
+                    for (int j = 0; j < count; ++j) {
+                        auto& w = state[(size_t)j];
+                        if (!first) w.prepare(p, g.n, p.slots, p.memo, p.interfaces);
+                        w.bridge.fill(0.0);
+                        L[first + j] = rootward_compact(w, p, (first + j) * TILE, m, w.bridge.data());
+                    }
+                    if (worker == 0) merge_tip(count, width);
+                    for (int wi = worker; wi < request; wi += team)
+                        for (int i : p.jobs[(size_t)wi]) reduce_pair(p, i, m, count, first, width);
+                    #pragma omp barrier
+                }
+            }
+        }
+    };
 
     double eval(const Tree& t, const Model<S>& model, Stats<S>* stats = nullptr) {
         bool grad = (stats != nullptr);
@@ -728,35 +1267,20 @@ template<int S> struct Pruner {
         if (!grad) return roots(model);
         total.assign((size_t)g.E * RATES * S * S, 0.0);
         int np = (data.p + TILE - 1) / TILE;
-        vector<double> L(np, 0.0);
+        vector<double> L((size_t)np, 0.0);
         // Thread-count-independent block size preserves exact 1t==8t associativity while keeping cores busy at P=200..3000.
         const int BLK = (np >= 128) ? 8 : ((np >= 32) ? 4 : 1);
-        int nblk = (np + BLK - 1) / BLK;
-        #pragma omp parallel
-        {
-            Buffer w(g.n, g.E, true);
-            vector<double> blk_cov(total.size(), 0.0);
-            #pragma omp for schedule(static, 1) ordered
-            for (int bi = 0; bi < nblk; ++bi) {
-                int c0 = bi * BLK, c1 = std::min(np, c0 + BLK);
-                if (grad) std::fill(blk_cov.begin(), blk_cov.end(), 0.0);
-                for (int ci = c0; ci < c1; ++ci) {
-                    L[ci] = inward(w, model, ci * TILE);
-                    if (grad) {
-                        std::fill(w.cov.begin(), w.cov.end(), 0.0);
-                        outward(w, model);
-                        for (size_t k = 0; k < blk_cov.size(); ++k) blk_cov[k] += w.cov[k];
-                    }
-                }
-                if (grad) {
-                    #pragma omp ordered
-                    { for (size_t k = 0; k < total.size(); ++k) total[k] += blk_cov[k]; }
-                }
-            }
-        }
+        #ifdef _OPENMP
+        const int workers = std::min((np + BLK - 1) / BLK, omp_get_max_threads());
+        #else
+        const int workers = 1;
+        #endif
+        if (handoff_image(S, BLK, g.E, workers)) Sweep<false>(*this).images(L, model, BLK);
+        else Sweep<true>(*this).messages(L, model, BLK);
         double ll = std::accumulate(L.begin(), L.end(), 0.0);
         require(std::isfinite(ll), "nonfinite likelihood");
-        if (stats) { stats->ll = ll; stats->accumulate(t, model, total); }
+        stats->ll = ll;
+        stats->accumulate(t, model, total);
         return ll;
     }
 };
@@ -933,6 +1457,7 @@ template<int S> double fisher_fit(Pruner<S>& p, Tree& t, Model<S>& m, double sto
         t = std::move(test); m = std::move(mod);
         gain = next - ll; ll = next;
     }
+    p.release_panels();
     return ll;
 }
 

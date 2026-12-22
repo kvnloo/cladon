@@ -961,9 +961,6 @@ int cladon_run_msa(
         std::vector<double> phi_bar;  // [M] (populated lazily only when banding M1*M2 > 4M)
         std::vector<float> prof_seq;  // [M * A_dim] (populated lazily only when fallback profile-score fires)
         std::vector<float> prof_3di;  // [M * 20]
-        // Associative hub-frame projection F_P[c] = sparse list of (hub_col, weight) for megascale O(M) merges
-        std::vector<std::vector<std::pair<int, float>>> hub_F;
-        double hub_mass = 0.0;
     };
 
     auto ensure_profile_seq_stats = [&](Profile& P) {
@@ -997,26 +994,9 @@ int cladon_run_msa(
         }
     };
 
-    // Forward-declared hub-frame state used for O(M) hub-index banding
-    bool use_hub_frame = false;
-    int M_hub = 0;
-    std::vector<int> seq_to_hub_idx(N, -1);
-    std::vector<std::vector<int>> hub_col_of;
-
     auto ensure_profile_phi = [&](Profile& P) {
         if ((int)P.phi_bar.size() == P.M) return;
         int M = P.M;
-        if (use_hub_frame && (int)P.hub_F.size() == M) {
-            P.phi_bar.assign(M, 0.0);
-            for (int c = 0; c < M; ++c) {
-                double ws = 0.0, hs = 0.0;
-                for (const auto& kv : P.hub_F[c]) { ws += kv.second; hs += kv.second * (double)kv.first; }
-                double val = (ws > 1e-9) ? (hs / ws) : ((c > 0) ? P.phi_bar[c - 1] : ((double)c * (double)M_hub / std::max(1, M)));
-                if (c > 0 && val < P.phi_bar[c - 1]) val = P.phi_bar[c - 1];
-                P.phi_bar[c] = val;
-            }
-            return;
-        }
         ensure_seriation();
         int K = (int)P.seqs.size();
         P.phi_bar.assign(M, 0.0);
@@ -1035,65 +1015,12 @@ int cladon_run_msa(
         }
     };
 
-
-
-    auto prune_sparse_col = [](std::vector<std::pair<int, float>>& vec) {
-        if (vec.empty()) return;
-        std::sort(vec.begin(), vec.end(), [](const auto& a, const auto& b){ return a.first < b.first; });
-        size_t w = 0;
-        float mx = 0.0f;
-        for (size_t i = 0; i < vec.size(); ++i) {
-            if (w > 0 && vec[w - 1].first == vec[i].first) vec[w - 1].second += vec[i].second;
-            else vec[w++] = vec[i];
-            if (vec[w - 1].second > mx) mx = vec[w - 1].second;
-        }
-        vec.resize(w);
-        if (vec.size() > 8) {
-            std::partial_sort(vec.begin(), vec.begin() + 8, vec.end(),
-                              [](const auto& a, const auto& b){ return a.second > b.second; });
-            vec.resize(8);
-            std::sort(vec.begin(), vec.end(), [](const auto& a, const auto& b){ return a.first < b.first; });
-        }
-        float thr = mx * 1e-3f;
-        vec.erase(std::remove_if(vec.begin(), vec.end(), [&](const auto& kv){ return kv.second < thr; }), vec.end());
-    };
-
-    auto make_leaf_profile = [&](int u, bool attach_hub = false) -> Profile {
+    auto make_leaf_profile = [&](int u) -> Profile {
         Profile P;
         P.seqs = {u};
         P.M = lens[u];
         P.pos.resize(lens[u]);
         std::iota(P.pos.begin(), P.pos.end(), 0);
-        if (attach_hub && use_hub_frame && P.M > 0) {
-            P.hub_F.resize(P.M);
-            double wu = seq_weights[u];
-            int hi = seq_to_hub_idx[u];
-            if (hi >= 0) {
-                P.hub_mass = wu;
-                for (int r = 0; r < P.M; ++r) {
-                    int hc = hub_col_of[hi][r];
-                    if (hc >= 0) P.hub_F[r].push_back({hc, (float)wu});
-                }
-            } else {
-                double hmass = 0.0;
-                for (const auto& nb : seq_adj[u]) {
-                    int nhi = seq_to_hub_idx[nb.other];
-                    if (nhi < 0) continue;
-                    double w_uh = wu * (double)nb.w;
-                    hmass += w_uh;
-                    const SparsePost& sp = nb.rev ? posts_T[nb.eid] : posts[nb.eid];
-                    const auto& hmap = hub_col_of[nhi];
-                    for (int r = 0; r < sp.L1; ++r) {
-                        for (int p = sp.row_ptr[r]; p < sp.row_ptr[r + 1]; ++p) {
-                            int hc = hmap[sp.col_idx[p]];
-                            if (hc >= 0) P.hub_F[r].push_back({hc, (float)(w_uh * (double)sp.vals[p])});
-                        }
-                    }
-                }
-                P.hub_mass = hmass;
-                for (int r = 0; r < P.M; ++r) prune_sparse_col(P.hub_F[r]);
-            }
-        }
         return P;
     };
 
@@ -1128,7 +1055,7 @@ int cladon_run_msa(
     // Reusable scratch for b_local (avoids O(N) alloc per merge!)
     std::vector<int> b_local_scratch(N, -1);
 
-    auto align_two_profiles = [&](Profile& A, Profile& B, bool allow_band, bool use_hub = false) -> Profile {
+    auto align_two_profiles = [&](Profile& A, Profile& B, bool allow_band) -> Profile {
         int M1 = A.M, M2 = B.M;
         Profile out;
         out.seqs.reserve(A.seqs.size() + B.seqs.size());
@@ -1144,10 +1071,6 @@ int cladon_run_msa(
             } else {
                 for (size_t k = 0; k < B.seqs.size(); ++k)
                     std::memcpy(out.pos.data() + (A.seqs.size() + k) * out.M, B.pos.data() + k * M2, (size_t)M2 * sizeof(int32_t));
-            }
-            if (use_hub) {
-                out.hub_mass = A.hub_mass + B.hub_mass;
-                out.hub_F = (M1 > 0) ? A.hub_F : B.hub_F;
             }
             return out;
         }
@@ -1189,26 +1112,13 @@ int cladon_run_msa(
 
         // Scale-invariant evidence-weighted fusion between posterior evidence and profile-profile score:
         // coverage = total_edge_w / (sum_wA * sum_wB) is strictly dimensionless in [0, 1] at every N!
-        bool has_hub_sig = (use_hub && use_hub_frame && A.hub_mass > 1e-9 && B.hub_mass > 1e-9 && !A.hub_F.empty() && !B.hub_F.empty());
-        float alpha_post = 0.0f;
-        float alpha_hub = 0.0f;
-        bool need_prof_score = false;
-        if (has_hub_sig) {
-            if (total_edge_w > 1e-9) {
-                alpha_post = 0.5f;
-                alpha_hub = 0.5f;
-            } else {
-                alpha_hub = 1.0f;
-            }
-        } else {
-            double sum_wA = 0.0, sum_wB = 0.0;
-            for (int u : A.seqs) sum_wA += seq_weights[u];
-            for (int v : B.seqs) sum_wB += seq_weights[v];
-            double denom_cov = std::min(sum_wA, sum_wB);
-            double cov = (denom_cov > 1e-12) ? (total_edge_w / denom_cov) : 0.0;
-            alpha_post = (cov > 0.0) ? (float)std::min(1.0, cov / (cov + 0.01)) : 0.0f;
-            need_prof_score = (cov < 0.01);
-        }
+        double sum_wA = 0.0, sum_wB = 0.0;
+        for (int u : A.seqs) sum_wA += seq_weights[u];
+        for (int v : B.seqs) sum_wB += seq_weights[v];
+        double denom_cov = std::min(sum_wA, sum_wB);
+        double cov = (denom_cov > 1e-12) ? (total_edge_w / denom_cov) : 0.0;
+        float alpha_post = (cov > 0.0) ? (float)std::min(1.0, cov / (cov + 0.01)) : 0.0f;
+        bool need_prof_score = (cov < 0.01);
         std::vector<float> embA, embB;
         if (need_prof_score) {
             ensure_profile_seq_stats(A);
@@ -1254,26 +1164,6 @@ int cladon_run_msa(
                 C_band.row_off[m1 + 1] = C_band.row_off[m1] + (size_t)(C_band.jhi[m1] - C_band.jlo[m1] + 1);
             }
             C_band.vals.assign(C_band.row_off[M1], 0.0f);
-
-            // Accumulate associative 3-hop hub-frame consistency C_hub = (F_A * F_B^T) / (mass_A * mass_B) in O(M)
-            if (has_hub_sig) {
-                std::vector<std::vector<std::pair<int, float>>> inv_B(M_hub);
-                for (int m2 = 0; m2 < M2; ++m2) {
-                    for (const auto& kv : B.hub_F[m2]) inv_B[kv.first].push_back({m2, kv.second});
-                }
-                float hnorm = alpha_hub / (float)(A.hub_mass * B.hub_mass);
-                for (int m1 = 0; m1 < M1; ++m1) {
-                    int lo = C_band.jlo[m1], hi = C_band.jhi[m1];
-                    float* crow = C_band.vals.data() + C_band.row_off[m1];
-                    for (const auto& kva : A.hub_F[m1]) {
-                        float va = kva.second * hnorm;
-                        for (const auto& kvb : inv_B[kva.first]) {
-                            int m2 = kvb.first;
-                            if (m2 >= lo && m2 <= hi) crow[m2 - lo] += va * kvb.second;
-                        }
-                    }
-                }
-            }
 
             // Accumulate sparse posteriors directly into C_band (ZERO dense M1*M2 matrix!)
             if (total_edge_w > 1e-9 && alpha_post > 0.0f) {
@@ -1474,24 +1364,6 @@ int cladon_run_msa(
                     out.pos[(size_t)(A.seqs.size() + k) * M_out + c] = B.pos[(size_t)k * M2 + cb];
             }
         }
-        if (use_hub && use_hub_frame) {
-            out.hub_mass = A.hub_mass + B.hub_mass;
-            out.hub_F.resize(M_out);
-            for (int c = 0; c < M_out; ++c) {
-                int ca = res.col_a[c], cb = res.col_b[c];
-                if (ca >= 0 && ca < (int)A.hub_F.size() && cb >= 0 && cb < (int)B.hub_F.size()) {
-                    auto& dst = out.hub_F[c];
-                    dst.reserve(A.hub_F[ca].size() + B.hub_F[cb].size());
-                    dst.insert(dst.end(), A.hub_F[ca].begin(), A.hub_F[ca].end());
-                    dst.insert(dst.end(), B.hub_F[cb].begin(), B.hub_F[cb].end());
-                    prune_sparse_col(dst);
-                } else if (ca >= 0 && ca < (int)A.hub_F.size()) {
-                    out.hub_F[c] = A.hub_F[ca];
-                } else if (cb >= 0 && cb < (int)B.hub_F.size()) {
-                    out.hub_F[c] = B.hub_F[cb];
-                }
-            }
-        }
         return out;
     };
 
@@ -1501,9 +1373,9 @@ int cladon_run_msa(
     std::vector<Profile> profs(2 * N - 1);
     for (int m = 0; m < (int)merges.size(); ++m) {
         int a = merges[m].a, b = merges[m].b;
-        Profile pA = (a < N) ? make_leaf_profile(a, use_hub_frame) : std::move(profs[a]);
-        Profile pB = (b < N) ? make_leaf_profile(b, use_hub_frame) : std::move(profs[b]);
-        profs[N + m] = align_two_profiles(pA, pB, N > 256, use_hub_frame);
+        Profile pA = (a < N) ? make_leaf_profile(a) : std::move(profs[a]);
+        Profile pB = (b < N) ? make_leaf_profile(b) : std::move(profs[b]);
+        profs[N + m] = align_two_profiles(pA, pB, N > 256);
         if (a >= N) profs[a] = Profile{};
         if (b >= N) profs[b] = Profile{};
     }
