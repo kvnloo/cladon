@@ -1017,8 +1017,9 @@ template<int S> struct Pruner {
             const auto inv = RowPlan<S>::guard(z.dot(y, m.pi), post, gate);
             Columns<S>::outer(x, y, inv, target);
         }
-        void consume(Panel& w, const Plan& p, const Bundle& x, int i, unsigned outside,
-                     const Model<S>& m, double* dst) const {
+        template <bool CheckCut, class PType>
+        void consume_impl(Panel& w, const PType& p, const Bundle& x, int i, unsigned outside,
+                          const Model<S>& m, double* dst) const {
             if (!w.below[i]) return;
             const auto a = p.step[i];
             const auto* t = P.data() + (size_t)a.edge * RATES;
@@ -1028,7 +1029,7 @@ template<int S> struct Pruner {
                 for (int r = 0; r < RATES; ++r) plan.update(x[r], t[r], w.root.post[r], dst + (size_t)r * S * S);
                 return;
             }
-            if constexpr (Compact) {
+            if constexpr (CheckCut && Compact) {
                 const int token = p.cut[i];
                 if (token >= 0) {
                     const auto& saved = w.crossing[(size_t)token];
@@ -1049,27 +1050,13 @@ template<int S> struct Pruner {
                 z.scale(nullptr);
             }
         }
+        void consume(Panel& w, const Plan& p, const Bundle& x, int i, unsigned outside,
+                     const Model<S>& m, double* dst) const {
+            consume_impl<true>(w, p, x, i, outside, m, dst);
+        }
         void consume_linear(Panel& w, const WirePlan& p, const Bundle& x, int i, unsigned outside,
                             const Model<S>& m, double* dst) const {
-            if (!w.below[i]) return;
-            const auto a = p.step[i];
-            const auto* t = P.data() + (size_t)a.edge * RATES;
-            const unsigned gate = w.below[i] & outside;
-            if (a.first < 0) {
-                const RowPlan<S> plan(w.tip[a.vertex], m.pi, gate);
-                for (int r = 0; r < RATES; ++r) plan.update(x[r], t[r], w.root.post[r], dst + (size_t)r * S * S);
-                return;
-            }
-            w.above[i] = static_cast<uint8_t>(outside);
-            for (int r = 0; r < RATES; ++r) {
-                State& z = w.at(p, WirePlan::arrival(i), r);
-                z.project(t[r], x[r]);
-                if (gate) {
-                    State y; raw(w, p, y, i, r);
-                    joint(x[r], y, z, m, w.root.post[r], gate, dst + (size_t)r * S * S);
-                }
-                z.scale(nullptr);
-            }
+            consume_impl<false>(w, p, x, i, outside, m, dst);
         }
         void trace(Panel& w, const Plan& p) const {
             for (auto [u, v, read, put] : p.steps) {
@@ -3633,6 +3620,26 @@ double compute_5branch_rell_supports(Pruner<S>& p, Tree& t, const Model<S>& m) {
         }
     }
     return 1.0;
+}
+
+
+template <int S>
+inline void compute_5branch_rell_supports_standalone(
+    UnrootedTree& T, int N, int M, const uint8_t* aln, const CTMCEigen& eig, double alpha
+) {
+    if (N < 4 || M <= 0) return;
+    Data<S> data(N, M, aln);
+    Model<S> mod;
+    mod.init_from_cladon_eigen(eig, std::clamp(alpha, 0.05, 50.0));
+    Pruner<S> pruner(data);
+    UnrootedTree F = T;
+    for (auto& ed : F.edges) ed.length = std::clamp(ed.length, 1e-4, 5.0);
+    const double ll0 = pruner.eval(F, mod);
+    const double coarse_tol = std::max(0.25, 1e-4 * std::abs(ll0));
+    const double ll = fisher_fit(pruner, F, mod, coarse_tol);
+    fisher_fit(pruner, F, mod, std::max(1e-3, 1e-7 * std::abs(ll)));
+    compute_5branch_rell_supports<S>(pruner, F, mod);
+    for (size_t i = 0; i < T.edges.size(); ++i) T.edges[i].support = F.edges[i].support;
 }
 
 } // namespace pathml

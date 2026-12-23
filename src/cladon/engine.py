@@ -4,6 +4,7 @@ import ctypes
 import hashlib
 import math
 import os
+import threading
 import platform
 import time
 import warnings
@@ -110,11 +111,40 @@ def _load_native():
     lib.cladon_phylo_get_newick.argtypes = [c_f64_p, c_i32_p]
     lib.cladon_phylo_get_newick.restype = ctypes.c_char_p
 
-    cldn_path = os.path.join(DATA_DIR, "cladon_hybrid.cldn").encode("utf-8")
-    if lib.cladon_load_encoder(cldn_path) != 0:
-        raise RuntimeError(f"Failed to load CLADON fallback encoder weights from {cldn_path}")
     _LIB = lib
     return lib
+
+
+_FALLBACK_LOADED = False
+_FALLBACK_LOCK = threading.Lock()
+
+
+def _ensure_fallback_encoder(lib: ctypes.CDLL) -> None:
+    global _FALLBACK_LOADED
+    if _FALLBACK_LOADED:
+        return
+    with _FALLBACK_LOCK:
+        if _FALLBACK_LOADED:
+            return
+        cldn_path = os.path.join(DATA_DIR, "cladon_hybrid.cldn").encode("utf-8")
+        if lib.cladon_load_encoder(cldn_path) != 0:
+            raise RuntimeError(f"Failed to load CLADON fallback encoder weights from {cldn_path}")
+        _FALLBACK_LOADED = True
+
+
+def _insert_low_occ(b_lens: np.ndarray, occ_mask: np.ndarray, tot_b: int, match_occ_min: float) -> np.ndarray:
+    w_num = b_lens.astype(np.int64) @ occ_mask.astype(np.int64)
+    if match_occ_min == 0.5:
+        return (2 * w_num) < int(tot_b)
+    return w_num.astype(np.float64) < (float(match_occ_min) * float(tot_b))
+
+
+def _insert_unsupported(
+    b_lens: np.ndarray, occ_mask: np.ndarray, tot_b: int, match_occ_min: float, sg_v: np.ndarray, a_dim: int
+) -> np.ndarray:
+    occ_cnt = np.sum(occ_mask, axis=0)
+    low_occ = _insert_low_occ(b_lens, occ_mask, tot_b, match_occ_min)
+    return (occ_cnt < 2) | low_occ | (sg_v < (1.0 / float(a_dim)))
 
 
 def _p_f32(arr: Optional[np.ndarray]):
@@ -516,6 +546,7 @@ class Cladon:
         q3 = np.empty((tot, 20), dtype=np.float32)
         zp = np.empty((tot, 32), dtype=np.float32)
         qp = np.empty((tot, 20), dtype=np.float32)
+        _ensure_fallback_encoder(self.lib)
         rc = self.lib.cladon_encode_batch(
             N, _p_i64(offsets), _p_u8(aa_flat), _p_f32(q3), _p_f32(zp), _p_f32(qp)
         )
@@ -933,7 +964,7 @@ class Cladon:
                     # Align every Plan-7 inter-Match / terminal insert bucket up to the progressive sub-MSA scaling
                     # ceiling (2 <= K_b <= 256, max_bl >= 2), reusing precomputed residue features (zero extra encoder
                     # passes, unconditional whenever M_match > 0) and left-packing unsupported columns via residue-
-                    # weighted occupancy under Plan-7's match_occ_min and 0.05 consistency floor.
+                    # weighted occupancy under Plan-7's match_occ_min and derived 1/A random-background consistency floor.
                     is_m = col_gamma > 0.0
                     out_p: List[np.ndarray] = []
                     out_g: List[np.ndarray] = []
@@ -1029,10 +1060,8 @@ class Cladon:
                                     sg_v = np.empty(sm_v, dtype=np.float32)
                                     if sm_v > 0:
                                         self.lib.cladon_msa_copy_result(_p_i32(sp_m), _p_f32(sg_v))
-                                        w_seq = b_lens.astype(np.float64) / float(tot_b)
-                                        occ_cnt = np.sum(sp_m >= 0, axis=0)
-                                        w_occ = w_seq @ (sp_m >= 0).astype(np.float64)
-                                        unsp = (occ_cnt < 2) | (w_occ < match_occ_min) | (sg_v < 0.05)
+                                        occ_mask = (sp_m >= 0)
+                                        unsp = _insert_unsupported(b_lens, occ_mask, tot_b, match_occ_min, sg_v, A_dim)
                                         if np.any(unsp):
                                             bp: List[np.ndarray] = []
                                             ci2 = 0

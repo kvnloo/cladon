@@ -38,7 +38,7 @@ def test_deterministic_jacobi_eigh_matches_numpy_and_cross_cpu():
         fp = os.path.join(td, "aln.npy")
         np.save(fp, aln)
         hashes = set()
-        for ct in ("GENERIC", "Haswell"):
+        for ct in ("SkylakeX", "Haswell"):
             env = {**os.environ, "OPENBLAS_CORETYPE": ct}
             p = subprocess.run([sys.executable, "-c", sub, fp], env=env, capture_output=True, text=True)
             if p.returncode == 0 and p.stdout.strip():

@@ -2182,7 +2182,7 @@ int cladon_infer_tree(
     // (pml_work_bytes <= 1,536 MiB; TILE = 16 patterns per thread) is checked BEFORE setting eng.R!
     const bool has_c20_req = (use_c20_model && S_dim == 20 && c20_pi && col_struct_cls);
     const size_t pml_mat_bytes = (size_t)(2 * N) * 4ULL * (size_t)S_dim * (size_t)S_dim * sizeof(double);
-    const bool pre_pathml = (!has_c20_req && N >= 4 && N <= 6000 &&
+    const bool pre_pathml = (!has_c20_req && N >= 4 && N <= 8000 &&
                              (S_dim == 4 || S_dim == 20) && pml_mat_bytes <= (96ULL << 20));
     bool use_cat8 = (!pre_pathml && large_n && !col_rate_cls.empty() && !has_c20_req);
     eng.setup_patterns(
@@ -2228,8 +2228,8 @@ int cladon_infer_tree(
         bme_refine_large_tree(T, M, S_dim, aln, &eng.model, 4, 10, alpha_init);
     }
 
-    // Boost-free PathML Gamma4 search gated by N <= 6,000, pml_mat_bytes <= 96 MiB, and true tiled working set <= 1,536 MiB
-    // (admits DNA up to N = 6,000 and protein up to ~2,790 under 1,536 MiB; skips legacy eng.alloc_clvs completely to save 0.5-2.5 GB RAM!).
+    // Boost-free PathML Gamma4 search gated by N <= 8,000, pml_mat_bytes <= 96 MiB, and true tiled working set <= 1,536 MiB
+    // (admits DNA up to N = 8,000 and protein up to ~2,790 under 1,536 MiB; skips legacy eng.alloc_clvs completely to save 0.5-2.5 GB RAM!).
     const bool run_pathml = (may_pathml && !eng.has_c20 && !eng.has_aux_indel && eng.R == 4);
     if (!run_pathml) {
         if (!eng.use_f32_clv && (size_t)(2 * N) * 2ULL * (size_t)eng.P * (size_t)eng.R * (size_t)S_dim * sizeof(double) > (2ULL << 30)) {
@@ -2479,19 +2479,33 @@ int cladon_infer_tree(
 
     int fin_it = large_n ? 2 : 4;
     for (int e = 0; e < (int)T.edges.size(); ++e) cur_ll = eng.optimize_branch(T, e, fin_it);
-    double c_hac = eng.compute_hac_and_supports(T);
+    const double saved_mu_indel = eng.mu_indel;
+    const int saved_used_c20 = eng.has_c20 ? 1 : 0;
+    const int saved_used_indel = eng.has_aux_indel ? 1 : 0;
+    const int saved_used_R = eng.R;
+    double c_hac = 1.0;
+    if (N >= 4 && !eng.has_c20 && !eng.has_aux_indel) {
+        // Unified 4-arm-cut equilibrium-lifted 5-branch quartet RELL support across ALL N:
+        // release legacy CLVs first so bounded-RAM SectorSweep/WaveTile never stacks peak memory!
+        CTMCEigen sup_eig = eng.model;
+        eng = PhyloMLEngine{};
+        if (S_dim == 4) cladon::pathml::compute_5branch_rell_supports_standalone<4>(T, N, M, aln, sup_eig, best_alpha);
+        else cladon::pathml::compute_5branch_rell_supports_standalone<20>(T, N, M, aln, sup_eig, best_alpha);
+    } else {
+        c_hac = eng.compute_hac_and_supports(T);
+    }
 
     g_last_phylo.newick = T.to_newick(names, collapse_polytomies != 0, min_support_collapse);
     g_last_phylo.loglik = cur_ll;
     g_last_phylo.c_hac = c_hac;
     g_last_phylo.gamma_alpha = best_alpha;
-    g_last_phylo.mu_indel = eng.mu_indel;
+    g_last_phylo.mu_indel = saved_mu_indel;
     g_last_phylo.n_nni = tot_nni;
     g_last_phylo.n_spr = tot_spr;
-    g_last_phylo.used_c20 = eng.has_c20 ? 1 : 0;
-    g_last_phylo.used_indel = eng.has_aux_indel ? 1 : 0;
+    g_last_phylo.used_c20 = saved_used_c20;
+    g_last_phylo.used_indel = saved_used_indel;
     g_last_phylo.used_pathml = 0;
-    g_last_phylo.used_R = eng.R;
+    g_last_phylo.used_R = saved_used_R;
     if (stage_fp) { log_stage("support_and_done", cur_ll, tot_nni, tot_spr); std::fclose(stage_fp); }
     return 0;
 }

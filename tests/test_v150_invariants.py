@@ -336,17 +336,17 @@ def test_indel_dna_large_n_uses_r2_not_r4():
 
 
 def test_over_budget_dna_uses_legacy_r2_not_g4():
-    """Tiled PathML admission: N = 6,050 DNA (> 6,000 cap) routes to legacy Gamma2 (R = 2),
+    """Tiled PathML admission: N = 8,050 DNA (> 8,000 cap) routes to legacy Gamma2 (R = 2),
     N = 3,100 protein (pml_work_bytes > 1,536 MiB) routes to legacy CAT20 (R = 1), and a wide
     64 x 60,000 binary DNA tree (P > 30,000 patterns) fits inside PathML (R = 4) cleanly."""
     cl = cladon.Cladon(device="cpu")
     dna = np.array(list("ACGT"))
     aa = np.array(list("ACDEFGHIKLMNPQRSTVWY"))
 
-    # 1. Above N = 6,000 DNA cap -> legacy Gamma2 (R = 2), never legacy Gamma4!
+    # 1. Above N = 8,000 DNA cap -> legacy Gamma2 (R = 2), never legacy Gamma4!
     rng = np.random.default_rng(15177)
     anc = rng.choice(dna, 16)
-    recs_d = [(f"d{i:04d}", "".join(np.where(rng.random(16) < 0.08, rng.choice(dna, 16), anc))) for i in range(6050)]
+    recs_d = [(f"d{i:04d}", "".join(np.where(rng.random(16) < 0.08, rng.choice(dna, 16), anc))) for i in range(8050)]
     tr_d = cl.infer_tree(recs_d, alphabet="dna")
     assert tr_d.stats["tree_scaling_path"] == "landmark_bme_g2_f32_nni"
     assert tr_d.stats["n_rate_categories"] == 2
