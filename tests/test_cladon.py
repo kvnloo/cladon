@@ -256,6 +256,31 @@ def test_rna_and_dna_exact_equivalence_with_u_preserved():
     assert tc_rna.newick == tc_dna.newick
 
 
+def test_minus_strand_coding_rna_preserves_u():
+    """Auto-ORF alignment of RNA whose ORF is on the reverse strand must return the input residues, not DNA."""
+    rng = np.random.default_rng(190)
+    sense = [a + b + c for a in "ACGT" for b in "ACGT" for c in "ACGT" if a + b + c not in {"TAA", "TAG", "TGA"}]
+    anc = [str(c) for c in rng.choice(sense, 200)]
+    fwd = []
+    for i in range(5):
+        codons = [str(rng.choice(sense)) if rng.random() < 0.08 else c for c in anc]
+        del codons[30 + 25 * i:32 + 25 * i]
+        fwd.append("".join(codons))
+    fwd[0] = fwd[0][:90] + "NRY" + fwd[0][93:]
+    comp = str.maketrans("ACGTRYN", "TGCAYRN")
+    dna_recs = [(f"s{i}", sq.translate(comp)[::-1]) for i, sq in enumerate(fwd)]
+    rna_recs = [(nm, sq.replace("T", "U")) for nm, sq in dna_recs]
+    cl = Cladon(device="cpp_lite")
+    m_dna = cl.align(dna_recs, alphabet="auto", run_null_calibration=False)
+    m_rna = cl.align(rna_recs, alphabet="auto", run_null_calibration=False)
+    assert m_dna.stats["orf_strand"] == m_rna.stats["orf_strand"] == "-"
+    assert m_dna.alphabet == "dna" and m_rna.alphabet == "rna"
+    assert {nm: s.replace("-", "") for nm, s in zip(m_rna.names, m_rna.aligned_seqs)} == dict(rna_recs)
+    assert m_rna.names == m_dna.names
+    assert m_rna.aligned_seqs == [s.replace("T", "U") for s in m_dna.aligned_seqs]
+    assert np.array_equal(m_rna.col_reliability, m_dna.col_reliability)
+
+
 def test_large_n_uses_plan7_not_dead_voronoi():
     """Verify N > 256 routes cleanly through Plan-7 medoid HMM (dead megascale_voronoi removed)."""
     import cladon.engine as eng_mod
