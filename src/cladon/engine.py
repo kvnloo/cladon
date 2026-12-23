@@ -759,10 +759,13 @@ class Cladon:
                         )
                         st_rc = dict(rc_res.stats)
                         st_rc["orf_strand"] = "-"
+                        aligned = [_revcomp_dna(s) for s in rc_res.aligned_seqs]
+                        if det == "rna":  # _revcomp_dna() always emits T
+                            aligned = [s.replace("T", "U") for s in aligned]
                         return MSAResult(
                             names=rc_res.names,
-                            aligned_seqs=[_revcomp_dna(s) for s in rc_res.aligned_seqs],
-                            alphabet=rc_res.alphabet,
+                            aligned_seqs=aligned,
+                            alphabet=det,
                             col_reliability=rc_res.col_reliability[::-1].copy(),
                             homologous=rc_res.homologous,
                             homology_z=rc_res.homology_z,
