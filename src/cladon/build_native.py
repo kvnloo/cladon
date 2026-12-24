@@ -39,7 +39,7 @@ def build_native(portable: bool = False, verbose: bool = True) -> str:
     if not cxx:
         raise RuntimeError("No C++20 compiler found (set CXX or install g++/clang++).")
 
-    flags = ["-O3", "-std=c++20", "-shared", "-fPIC", f"-I{native_dir}"]
+    flags = ["-O3", "-std=c++20", "-ffp-contract=off", "-shared", "-fPIC", f"-I{native_dir}"]
     if not portable and platform.machine().lower() in ("x86_64", "amd64"):
         flags.append("-march=native")
     if platform.system() == "Darwin":

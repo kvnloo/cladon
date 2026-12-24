@@ -59,7 +59,7 @@ def _compile_native(native_dir: Path, out_lib: Path) -> None:
     out_lib.parent.mkdir(parents=True, exist_ok=True)
     cxx = _find_cxx()
     src = native_dir / "cladon_native.cpp"
-    base_flags = ["-O3", "-std=c++20", "-shared", "-fPIC", f"-I{native_dir}"]
+    base_flags = ["-O3", "-std=c++20", "-ffp-contract=off", "-shared", "-fPIC", f"-I{native_dir}"]
     if os.environ.get("CLADON_NATIVE", "0") == "1" and platform.machine().lower() in ("x86_64", "amd64"):
         base_flags.append("-march=native")
 
