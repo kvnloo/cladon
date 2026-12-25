@@ -224,7 +224,7 @@ def encode_proteins_esm35(
         h_out = np.empty((tot, 480), dtype=np.float32)
 
     lens = offsets[1:] - offsets[:-1]
-    order = np.argsort(lens)
+    order = np.argsort(lens, kind="stable")
     max_batch_tokens = 24000 if dev.type == "cuda" else 6000
     chunk_window = 1022
 

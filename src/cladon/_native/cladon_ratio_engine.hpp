@@ -598,13 +598,14 @@ template<int S> struct RatioEngine {
         int last = -1;
         float last_t = -1.0f;
         size_t next_gap = 0;
-        F tmp[S * H], hat[S * H], hat_d[S * H]{}, raw_d[S * H]{}, d_marg[H]{}, arm0[S * H]{}, d_arm0[S * H]{}, pruned[H]{};
+        F tmp[S * H], hat[S * H], hat_d[S * H]{}, raw_d[S * H]{}, rd_k[H]{}, d_marg[H]{}, arm0[S * H]{}, d_arm0[S * H]{}, pruned[H]{};
         I pruned_e[H]{};
         for (size_t k = 0; k < p.move.size(); ++k) {
             const Move& c = q.move[p.move[k]];
             const auto* st = q.steps.data() + c.path;
             if (c.d != last) {
                 near_end(q, a, c.d, raw_d, start);
+                normalize(raw_d, rd_k);
                 multiply(hat_d, q.Ui.data(), raw_d);
                 dot_pi(d_marg, raw_d, q.pi);
                 last = c.d; last_t = -1.0f;
@@ -631,7 +632,7 @@ template<int S> struct RatioEngine {
                     split(pruned[h], pruned_e[h]);
                     if (open) {
                         F g_scale = scale * d_marg[h];
-                        I ge = e;
+                        I ge = e; I md{}; add_power(md, rd_k[h], alive); ge -= md;
                         split(g_scale, ge);
                         F gt; two_pow(ge, gt);
                         Sites<1>& o = w.gaps.get()[next_gap];
@@ -653,7 +654,9 @@ template<int S> struct RatioEngine {
             dot(rest, here, a[c.z].f, q.pi);
             multiply(hat, q.Ui.data(), here);
             flow(q, rate, c.t[1], here, hat, arm1, d_arm1);
+            F kz[H]{};
             near_end(q, a, c.z, tmp, start);
+            normalize(tmp, kz);
             multiply(hat, q.Ui.data(), tmp);
             flow(q, rate, c.t[2], tmp, hat, arm2, d_arm2);
             Sites<3>& o = w.moves.get()[k];
@@ -661,6 +664,7 @@ template<int S> struct RatioEngine {
                 const I alive = (rest[h] > F{}) & (pruned[h] > F{});
                 F scale = alive ? pruned[h] / rest[h] : F{};
                 I e = pruned_e[h] & alive; add_power(e, a[c.z].mul[h], alive);
+                I md{}, mz{}; add_power(md, rd_k[h], alive); add_power(mz, kz[h], alive); e -= (md + mz);
                 split(scale, e);
                 F v[4]{};
                 for (int s = 0; s < S; ++s) {

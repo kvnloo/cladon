@@ -76,7 +76,8 @@ def _load_native():
     ]
     lib.cladon_run_msa.restype = ctypes.c_int
 
-    lib.cladon_profile_hmm_project.argtypes = [
+
+    lib.cladon_kernel_plan7_project.argtypes = [
         ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_int,
@@ -87,8 +88,23 @@ def _load_native():
         ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
         ctypes.c_float,
+        ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
     ]
-    lib.cladon_profile_hmm_project.restype = ctypes.c_int
+    lib.cladon_kernel_plan7_project.restype = ctypes.c_int
+
+    lib.cladon_bka_pack_all_buckets.argtypes = [
+        ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
+        ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
+        ctypes.c_float, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    lib.cladon_bka_pack_all_buckets.restype = ctypes.c_int
 
     lib.cladon_msa_get_dims.argtypes = [c_i32_p, c_i32_p, c_f32_p]
     lib.cladon_msa_get_dims.restype = ctypes.c_int
@@ -137,6 +153,168 @@ def _insert_low_occ(b_lens: np.ndarray, occ_mask: np.ndarray, tot_b: int, match_
     if match_occ_min == 0.5:
         return (2 * w_num) < int(tot_b)
     return w_num.astype(np.float64) < (float(match_occ_min) * float(tot_b))
+
+
+
+def _effective_length_backbone_ids(sk_n: np.ndarray, lens: np.ndarray, k_cap: int) -> np.ndarray:
+    """Select up to k_cap diverse, homologous full-length backbone landmarks.
+
+    Maximizes novelty times coherence-blended effective homologous length:
+        c_soft(u) = (1 - min(||mu||, 1)) + min(||mu||, 1) * max(cos(z_u, mu_hat), 0)
+        score(u)  = (1 - max_{s in S} cos(z_u, z_s)) * L_u * c_soft(u)^3.
+    Removes the hard 0.65 * median_len length cutoff while preserving canonical-order determinism.
+    """
+    n = int(len(sk_n))
+    k_cap = min(int(k_cap), n)
+    if k_cap >= n:
+        return np.arange(n, dtype=np.int32)
+    sk64 = np.asarray(sk_n, dtype=np.float64)
+    l_f = np.maximum(lens.astype(np.float64), 1.0)
+    mu = np.einsum("ij->j", sk64) / float(n)
+    mu_n = float(np.sqrt(np.dot(mu, mu)))
+    cent = mu / max(mu_n, 1e-12)
+    c_pos = np.maximum(np.einsum("ij,j->i", sk64, cent), 0.0)
+    # Blend centroid homology by ||mu|| so structureless inputs (||mu|| ~ 0) stay neutral,
+    # and cube c_soft so pure full-length members outrank foreign-domain carriers while penalizing fragments linearly.
+    coh = min(mu_n, 1.0)
+    c_soft = (1.0 - coh) + coh * c_pos
+    l_eff = l_f * (c_soft * c_soft * c_soft)
+    if float(l_eff.max()) <= 0.0:
+        l_eff = l_f
+    first = int(np.argmax(l_eff))
+    chosen = [first]
+    max_sim = np.einsum("ij,j->i", sk64, sk64[first])
+    used = np.zeros(n, dtype=bool)
+    used[first] = True
+    for _ in range(1, k_cap):
+        sc = np.maximum(1.0 - max_sim, 0.0) * l_eff
+        sc[used] = -1.0
+        nxt = int(np.argmax(sc))
+        chosen.append(nxt)
+        used[nxt] = True
+        np.maximum(max_sim, np.einsum("ij,j->i", sk64, sk64[nxt]), out=max_sim)
+    return np.ascontiguousarray(sorted(chosen), dtype=np.int32)
+
+
+def _leading_pc_proj(x: np.ndarray) -> np.ndarray:
+    """Deterministic leading-PC projection via power iteration with canonical sign."""
+    m = len(x)
+    xc = x - x.mean(axis=0, keepdims=True)
+    # Deterministic initialization from the row farthest from centroid (tie broken by canonical index)
+    r2 = np.einsum("ij,ij->i", xc, xc)
+    i0 = int(np.argmax(r2))
+    if r2[i0] <= 1e-14:
+        return np.arange(m, dtype=np.float64)
+    v = xc[i0].astype(np.float64, copy=True)
+    v /= max(float(np.linalg.norm(v)), 1e-12)
+    for _ in range(10):
+        u = np.einsum("ij,j->i", xc, v)
+        vn = np.einsum("ij,i->j", xc, u)
+        nrm = float(np.sqrt(np.dot(vn, vn)))
+        if nrm <= 1e-12:
+            break
+        v = vn / nrm
+    proj = np.einsum("ij,j->i", xc, v)
+    skew3 = float(np.sum(proj * proj * proj))
+    if abs(skew3) > 1e-12:
+        if skew3 < 0.0:
+            proj = -proj
+    else:
+        idx_s = sorted(range(int(proj.size)), key=lambda i: (-round(abs(float(proj[i])), 12), -float(proj[i])))
+        k = 0
+        while k < len(idx_s):
+            pk = float(proj[idx_s[k]])
+            if k + 1 < len(idx_s):
+                pn = float(proj[idx_s[k + 1]])
+                if abs(abs(pk) - abs(pn)) <= 1e-12 and pk * pn < 0.0:
+                    k += 2
+                    continue
+            if abs(pk) > 1e-12:
+                if pk < 0.0:
+                    proj = -proj
+                break
+            k += 1
+    return proj
+
+
+def _partition_bisect_clades(sk_n: np.ndarray, g_max: int) -> Tuple[List[np.ndarray], np.ndarray]:
+    """O(N log G) deterministic divisive Ward / 2-means clade partition (exact canonical-order invariant)."""
+    n = int(len(sk_n))
+    g_max = max(1, min(int(g_max), n))
+    if g_max <= 1 or n <= 2:
+        return [np.arange(n, dtype=np.int32)], np.zeros(n, dtype=np.int32)
+
+    def _sse(arr: np.ndarray) -> float:
+        if len(arr) <= 1:
+            return 0.0
+        x = sk_n[arr].astype(np.float64)
+        xc = x - x.mean(axis=0, keepdims=True)
+        return float(np.einsum("ij,ij->", xc, xc))
+
+    clusters: List[Tuple[float, np.ndarray]] = [(_sse(np.arange(n, dtype=np.int32)), np.arange(n, dtype=np.int32))]
+    while len(clusters) < g_max:
+        bi = max(
+            range(len(clusters)),
+            key=lambda i: (clusters[i][0], len(clusters[i][1]), -int(clusters[i][1][0])) if len(clusters[i][1]) > 1 else (-1.0, 0, 0),
+        )
+        if len(clusters[bi][1]) <= 1:
+            break
+        _, g = clusters.pop(bi)
+        x = sk_n[g].astype(np.float64)
+        proj = _leading_pc_proj(x)
+        side = proj >= 0.0
+        if side.all() or (~side).all():
+            med = float(np.median(proj))
+            side = proj > med
+            if side.all() or (~side).all():
+                side = np.arange(len(g)) >= (len(g) // 2)
+        for _ in range(3):
+            m0 = x[~side].mean(axis=0)
+            m1 = x[side].mean(axis=0)
+            d0 = np.einsum("ij,ij->i", x - m0, x - m0)
+            d1 = np.einsum("ij,ij->i", x - m1, x - m1)
+            ns = d1 < d0
+            if ns.all() or (~ns).all() or np.array_equal(ns, side):
+                break
+            side = ns
+        g_l = np.sort(g[~side])
+        g_r = np.sort(g[side])
+        clusters.append((_sse(g_l), g_l))
+        clusters.append((_sse(g_r), g_r))
+    groups = sorted([c[1] for c in clusters], key=lambda arr: int(arr[0]))
+    seq_group = np.empty(n, dtype=np.int32)
+    for gi, g in enumerate(groups):
+        seq_group[g] = gi
+    return groups, seq_group
+
+
+def _unit_std_kernel_weights(sk_n: np.ndarray, groups: List[np.ndarray], core_ids: np.ndarray) -> np.ndarray:
+    """Smooth empirical-Bayes shrunk subfamily kernel weights over core landmarks:
+    w_{g,k} ~ exp((cos(c_g, s_k) - max) * sd / (sd^2 + 1 / D_sk))."""
+    g_cnt = len(groups)
+    k_cnt = len(core_ids)
+    sk64 = np.asarray(sk_n, dtype=np.float64)
+    core_sk = sk64[core_ids]
+    cents = np.empty((g_cnt, sk64.shape[1]), dtype=np.float64)
+    for gi, g in enumerate(groups):
+        c = np.einsum("ij->j", sk64[g]) / float(len(g))
+        cents[gi] = c / max(float(np.sqrt(np.dot(c, c))), 1e-12)
+    sim = np.einsum("ik,jk->ij", cents, core_sk)
+    out = np.empty((g_cnt, k_cnt), dtype=np.float32)
+    # Unit-sphere variance scale sigma0^2 = 1 / D_sk: smooth shrinkage dampening low-spread
+    # noise and single-clade rows while preserving sharp subfamily specialization on multi-clade families.
+    sigma0_sq = 1.0 / float(max(1, sk64.shape[1]))
+    for gi in range(g_cnt):
+        row = sim[gi]
+        sd = float(np.std(row))
+        if sd > 1e-6:
+            z = (row - float(row.max())) * (sd / (sd * sd + sigma0_sq))
+            w = np.exp(np.clip(z, -40.0, 0.0))
+        else:
+            w = np.ones(k_cnt, dtype=np.float64)
+        sw = float(w.sum())
+        out[gi] = (w / max(sw, 1e-12)).astype(np.float32)
+    return np.ascontiguousarray(out, dtype=np.float32)
 
 
 def _insert_unsupported(
@@ -337,7 +515,8 @@ def _build_canonical_spanner_with_hubs(sketches: np.ndarray) -> Tuple[np.ndarray
     edges_set: set = set()
     top_hubs: List[int] = []
     mode = "sparse_exact"
-    sim = sketches @ sketches.T
+    sk64_s = np.asarray(sketches, dtype=np.float64)
+    sim = np.einsum("ik,jk->ij", sk64_s, sk64_s).astype(np.float32)
     np.fill_diagonal(sim, -2.0)
     top_k = np.argpartition(-sim, kth=min(k, N - 2), axis=1)[:, :k]
     for u in range(N):
@@ -847,31 +1026,12 @@ class Cladon:
             match_occ_min = 0.50
             use_plan7 = (N > 256)
             if use_plan7:
-                lens_u = offsets[1:] - offsets[:-1]
-                med_l = float(np.median(lens_u))
-                elig = [i for i in range(N) if float(lens_u[i]) >= 0.65 * med_l]
-                if len(elig) < k_core_cap:
-                    elig = sorted(range(N), key=lambda i: (-int(lens_u[i]), i))[:k_core_cap]
-                    elig.sort()
-                sk_e = sketches[elig]
-                sk_n = sk_e / np.maximum(np.linalg.norm(sk_e, axis=1, keepdims=True), 1e-8)
-                mean_v = sk_n.mean(axis=0)
-                mean_v /= max(float(np.linalg.norm(mean_v)), 1e-8)
-                d0 = 1.0 - (sk_n @ mean_v)
-                first_loc = int(np.argmin(d0))
-                chosen_loc = [first_loc]
-                min_dist = 1.0 - (sk_n @ sk_n[first_loc])
-                min_dist[first_loc] = -1.0
-                for _ in range(k_core_cap - 1):
-                    nxt = int(np.argmax(min_dist))
-                    chosen_loc.append(nxt)
-                    d_new = 1.0 - (sk_n @ sk_n[nxt])
-                    min_dist = np.minimum(min_dist, d_new)
-                    min_dist[nxt] = -1.0
-                core_ids = np.ascontiguousarray(sorted(elig[i] for i in chosen_loc), dtype=np.int32)
+                lens_u = (offsets[1:] - offsets[:-1]).astype(np.int64)
+                sk_n = sketches / np.maximum(np.linalg.norm(sketches, axis=1, keepdims=True), 1e-8)
+                core_ids = _effective_length_backbone_ids(sk_n, lens_u, k_core_cap)
                 K_c = len(core_ids)
 
-                c_lens = np.array([int(offsets[u + 1] - offsets[u]) for u in core_ids], dtype=np.int64)
+                c_lens = lens_u[core_ids]
                 c_off = np.zeros(K_c + 1, dtype=np.int64)
                 np.cumsum(c_lens, out=c_off[1:])
                 tot_c = int(c_off[-1])
@@ -907,7 +1067,8 @@ class Cladon:
                 )
                 if rc_c != 0:
                     raise RuntimeError("Native CLADON Plan-7 backbone MSA failed")
-                b_N = ctypes.c_int32(0); b_M = ctypes.c_int32(0)
+                b_N = ctypes.c_int32(0)
+                b_M = ctypes.c_int32(0)
                 b_stats6 = np.zeros(6, dtype=np.float32)
                 self.lib.cladon_msa_get_dims(ctypes.byref(b_N), ctypes.byref(b_M), _p_f32(b_stats6))
                 M_B = int(b_M.value)
@@ -919,7 +1080,19 @@ class Cladon:
                 em_e1_b = float(b_stats6[1]) if b_stats6[1] > 0 else (0.68 if is_prot else 0.86)
                 em_d2_b = float(b_stats6[2]) if b_stats6[2] > 0 else (0.006 if is_prot else 0.002)
                 em_e2_b = float(b_stats6[3]) if b_stats6[3] > 0 else (0.94 if is_prot else 0.96)
-                rc = self.lib.cladon_profile_hmm_project(
+                stats6 = b_stats6.copy()
+
+                # Unit-std subfamily kernel Plan-7 projection -> O(sum L) sparse residue->column indices
+                groups, seq_group = _partition_bisect_clades(sk_n, min(64, N))
+                group_core_w = _unit_std_kernel_weights(sk_n, groups, core_ids)
+                tot_res = int(offsets[-1])
+                out_col = np.empty(tot_res, dtype=np.int32)
+                m_m_c = ctypes.c_int32(0)
+                t_mid_c = ctypes.c_float(0.0)
+                match_cols_buf = np.empty(max(1, M_B), dtype=np.int32)
+                match_gamma_buf = np.empty(max(1, M_B), dtype=np.float32)
+
+                M = int(self.lib.cladon_kernel_plan7_project(
                     N, _p_i64(offsets), _p_u8(aa_flat),
                     _p_f32(q3), _p_f32(zp_f32), _p_u16(zp_f16), _p_f32(qp),
                     A_dim,
@@ -931,9 +1104,56 @@ class Cladon:
                     K_c, _p_i32(core_ids), M_B, _p_i32(core_pos), _p_f32(core_gamma),
                     em_d1_b, em_e1_b, em_d2_b, em_e2_b,
                     match_occ_min,
-                )
-                if rc != 0:
-                    raise RuntimeError("Native CLADON Plan-7 Profile-HMM projection failed")
+                    len(groups), _p_i32(seq_group), _p_f32(group_core_w),
+                    _p_i32(out_col), ctypes.byref(m_m_c), _p_i32(match_cols_buf), _p_f32(match_gamma_buf), ctypes.byref(t_mid_c),
+                ))
+                if M < 0:
+                    raise RuntimeError("Native CLADON kernel Plan-7 projection failed")
+                M_m = int(m_m_c.value)
+                match_cols = match_cols_buf[:M_m].copy()
+                match_gamma = match_gamma_buf[:M_m].copy()
+
+                # Karlin-Altschul progressive block packing for ALL insert buckets (dense <= 32M cells, exact Myers-Miller linear-space > 32M)
+                # (unbounded K_b >= 2, O(sum L) sparse coordinate assembly)
+                if M_m > 0 and M > 0:
+                    M_packed = int(self.lib.cladon_bka_pack_all_buckets(
+                        N, _p_i64(offsets), _p_u8(aa_flat),
+                        _p_f32(q3), _p_f32(zp_f32), _p_u16(zp_f16), _p_f32(qp),
+                        A_dim,
+                        _p_f64(pi_seq), _p_f64(ev_seq), _p_f64(U_seq), _p_f64(Uinv_seq),
+                        _p_f64(pi_3di), _p_f64(ev_3di), _p_f64(U_3di), _p_f64(Uinv_3di),
+                        D_emb,
+                        self._RHO_3DI, self._W_SEQ, self._W_3DI if is_prot else 0.0,
+                        self._W_EMB if is_prot else 0.0, self._W_PSSM if is_prot else 0.0,
+                        em_d1_b, em_e1_b, em_d2_b, em_e2_b,
+                        float(t_mid_c.value), M, M_m, _p_i32(match_cols), _p_i32(out_col),
+                    ))
+                    if M_packed > 0:
+                        M = M_packed
+                    col_gamma = np.zeros(M, dtype=np.float32)
+                    col_gamma[match_cols] = match_gamma
+                else:
+                    col_gamma = np.zeros(M, dtype=np.float32)
+
+                # Vectorized O(N*M) byte assembly from sparse per-residue coordinates (zero dense int32 matrix!)
+                unique_aligned = []
+                gap_byte = ord("-")
+                row_buf = np.empty(M, dtype=np.uint8)
+                for u in range(N):
+                    o0, o1 = int(offsets[u]), int(offsets[u + 1])
+                    seq_u = ds.unique_seqs[u]
+                    if ds.alphabet == "rna":
+                        seq_u = seq_u.replace("T", "U")
+                    if seq_u.isascii():
+                        row_buf.fill(gap_byte)
+                        if o1 > o0:
+                            row_buf[out_col[o0:o1]] = np.frombuffer(seq_u.encode("ascii"), dtype=np.uint8)
+                        unique_aligned.append(row_buf.tobytes().decode("ascii"))
+                    else:
+                        uch = np.full(M, "-", dtype="<U1")
+                        if o1 > o0:
+                            uch[out_col[o0:o1]] = list(seq_u)
+                        unique_aligned.append("".join(uch))
                 eu, ev, spanner_mode = c_eu, c_ev, "plan7_medoid_hmm"
             else:
                 eu, ev, spanner_mode, hub_ids = _build_canonical_spanner_with_hubs(sketches)
@@ -954,166 +1174,25 @@ class Cladon:
                 if rc != 0:
                     raise RuntimeError("Native CLADON MSA failed")
 
-            out_N = ctypes.c_int32(0)
-            out_M = ctypes.c_int32(0)
-            stats6 = np.zeros(6, dtype=np.float32)
-            self.lib.cladon_msa_get_dims(ctypes.byref(out_N), ctypes.byref(out_M), _p_f32(stats6))
-            M = int(out_M.value)
-            aln_pos = np.empty((N, M), dtype=np.int32)
-            col_gamma = np.empty(M, dtype=np.float32)
-            if M > 0 and N > 0:
-                self.lib.cladon_msa_copy_result(_p_i32(aln_pos), _p_f32(col_gamma))
-                if use_plan7 and np.any(col_gamma > 0.0):
-                    # Align every Plan-7 inter-Match / terminal insert bucket up to the progressive sub-MSA scaling
-                    # ceiling (2 <= K_b <= 256, max_bl >= 2), reusing precomputed residue features (zero extra encoder
-                    # passes, unconditional whenever M_match > 0) and left-packing unsupported columns via residue-
-                    # weighted occupancy under Plan-7's match_occ_min and derived 1/A random-background consistency floor.
-                    is_m = col_gamma > 0.0
-                    out_p: List[np.ndarray] = []
-                    out_g: List[np.ndarray] = []
-                    c_i = 0
-                    while c_i < M:
-                        if is_m[c_i]:
-                            c_j = c_i + 1
-                            while c_j < M and is_m[c_j]:
-                                c_j += 1
-                            out_p.append(aln_pos[:, c_i:c_j])
-                            out_g.append(col_gamma[c_i:c_j])
-                            c_i = c_j
-                        else:
-                            c_j = c_i + 1
-                            while c_j < M and not is_m[c_j]:
-                                c_j += 1
-                            sub_blk = aln_pos[:, c_i:c_j]
-                            act_u: List[int] = []
-                            spans: List[Tuple[int, int]] = []
-                            max_bl = 0
-                            for u_i in range(N):
-                                vals = sub_blk[u_i][sub_blk[u_i] >= 0]
-                                if len(vals) > 0:
-                                    r0, r1 = int(vals[0]), int(vals[-1]) + 1
-                                    act_u.append(u_i)
-                                    spans.append((r0, r1))
-                                    if r1 - r0 > max_bl:
-                                        max_bl = r1 - r0
-                            K_b = len(act_u)
-                            if 2 <= K_b <= 256 and max_bl >= 2:
-                                b_lens = np.array([r1 - r0 for r0, r1 in spans], dtype=np.int64)
-                                b_off = np.zeros(K_b + 1, dtype=np.int64)
-                                np.cumsum(b_lens, out=b_off[1:])
-                                tot_b = int(b_off[-1])
-                                b_aa = np.empty(tot_b, dtype=np.uint8)
-                                b_q3 = np.empty((tot_b, 20), dtype=np.float32) if q3 is not None else None
-                                b_qp = np.empty((tot_b, 20), dtype=np.float32) if qp is not None else None
-                                b_z32 = np.empty((tot_b, D_emb), dtype=np.float32) if zp_f32 is not None else None
-                                b_z16 = np.empty((tot_b, D_emb), dtype=np.uint16) if zp_f16 is not None else None
-                                sk_dim = A_dim + (D_emb if (b_z32 is not None or b_z16 is not None) else 0)
-                                b_sk = np.zeros((K_b, sk_dim), dtype=np.float32)
-                                for bi, (u_i, (r0, r1)) in enumerate(zip(act_u, spans)):
-                                    g0 = int(offsets[u_i]) + r0
-                                    g1 = int(offsets[u_i]) + r1
-                                    d0 = int(b_off[bi])
-                                    d1 = int(b_off[bi + 1])
-                                    sl_aa = aa_flat[g0:g1]
-                                    b_aa[d0:d1] = sl_aa
-                                    cnt_a = np.bincount(sl_aa[sl_aa < A_dim], minlength=A_dim).astype(np.float32)
-                                    n_a = float(np.linalg.norm(cnt_a))
-                                    if n_a > 1e-8:
-                                        b_sk[bi, :A_dim] = cnt_a / n_a
-                                    if b_q3 is not None:
-                                        b_q3[d0:d1] = q3[g0:g1]
-                                    if b_qp is not None:
-                                        b_qp[d0:d1] = qp[g0:g1]
-                                    if b_z32 is not None:
-                                        sl_z = zp_f32[g0:g1]
-                                        b_z32[d0:d1] = sl_z
-                                        mz = sl_z.mean(axis=0)
-                                        nz = float(np.linalg.norm(mz))
-                                        if nz > 1e-8:
-                                            b_sk[bi, A_dim:] = mz / nz
-                                    elif b_z16 is not None:
-                                        b_z16[d0:d1] = zp_f16[g0:g1]
-                                        sl_z = zp_f16[g0:g1].view(np.float16).astype(np.float32)
-                                        mz = sl_z.mean(axis=0)
-                                        nz = float(np.linalg.norm(mz))
-                                        if nz > 1e-8:
-                                            b_sk[bi, A_dim:] = mz / nz
-                                b_eu, b_ev, _, _ = _build_canonical_spanner_with_hubs(b_sk)
-                                rc_b = self.lib.cladon_run_msa(
-                                    K_b, _p_i64(b_off), _p_u8(b_aa),
-                                    _p_f32(b_q3), _p_f32(b_z32), _p_u16(b_z16), _p_f32(b_qp),
-                                    _p_f32(b_sk), int(b_sk.shape[1]),
-                                    len(b_eu), _p_i32(b_eu), _p_i32(b_ev),
-                                    A_dim,
-                                    _p_f64(pi_seq), _p_f64(ev_seq), _p_f64(U_seq), _p_f64(Uinv_seq),
-                                    _p_f64(pi_3di), _p_f64(ev_3di), _p_f64(U_3di), _p_f64(Uinv_3di),
-                                    D_emb,
-                                    self._RHO_3DI, self._W_SEQ, self._W_3DI if is_prot else 0.0,
-                                    self._W_EMB if is_prot else 0.0, self._W_PSSM if is_prot else 0.0,
-                                    self._CONSISTENCY_ROUNDS, self._REFINE_ROUNDS, 1,
-                                    None, 0,
-                                )
-                                if rc_b == 0:
-                                    sN = ctypes.c_int32(0)
-                                    sM = ctypes.c_int32(0)
-                                    st_b = np.zeros(6, dtype=np.float32)
-                                    self.lib.cladon_msa_get_dims(ctypes.byref(sN), ctypes.byref(sM), _p_f32(st_b))
-                                    sm_v = int(sM.value)
-                                    sp_m = np.empty((K_b, sm_v), dtype=np.int32)
-                                    sg_v = np.empty(sm_v, dtype=np.float32)
-                                    if sm_v > 0:
-                                        self.lib.cladon_msa_copy_result(_p_i32(sp_m), _p_f32(sg_v))
-                                        occ_mask = (sp_m >= 0)
-                                        unsp = _insert_unsupported(b_lens, occ_mask, tot_b, match_occ_min, sg_v, A_dim)
-                                        if np.any(unsp):
-                                            bp: List[np.ndarray] = []
-                                            ci2 = 0
-                                            while ci2 < sm_v:
-                                                if not unsp[ci2]:
-                                                    cj2 = ci2 + 1
-                                                    while cj2 < sm_v and not unsp[cj2]:
-                                                        cj2 += 1
-                                                    bp.append(sp_m[:, ci2:cj2])
-                                                    ci2 = cj2
-                                                else:
-                                                    cj2 = ci2 + 1
-                                                    while cj2 < sm_v and unsp[cj2]:
-                                                        cj2 += 1
-                                                    sub2 = sp_m[:, ci2:cj2]
-                                                    cnt2 = np.sum(sub2 >= 0, axis=1)
-                                                    w2 = int(cnt2.max())
-                                                    if w2 > 0:
-                                                        pk2 = np.full((K_b, w2), -1, dtype=np.int32)
-                                                        for ui2 in np.where(cnt2 > 0)[0]:
-                                                            v2 = sub2[ui2][sub2[ui2] >= 0]
-                                                            pk2[ui2, :len(v2)] = v2
-                                                        bp.append(pk2)
-                                                    ci2 = cj2
-                                            sp_m = np.concatenate(bp, axis=1) if bp else sp_m[:, :0]
-                                            sm_v = sp_m.shape[1]
-                                    full_b = np.full((N, sm_v), -1, dtype=np.int32)
-                                    for bi, (u_i, (r0, r1)) in enumerate(zip(act_u, spans)):
-                                        row_b = sp_m[bi]
-                                        full_b[u_i] = np.where(row_b >= 0, row_b + r0, -1)
-                                    out_p.append(full_b)
-                                    out_g.append(np.zeros(sm_v, dtype=np.float32))
-                                    c_i = c_j
-                                    continue
-                            out_p.append(sub_blk)
-                            out_g.append(col_gamma[c_i:c_j])
-                            c_i = c_j
-                    aln_pos = np.concatenate(out_p, axis=1)
-                    col_gamma = np.concatenate(out_g, axis=0)
-                    M = aln_pos.shape[1]
+                out_N = ctypes.c_int32(0)
+                out_M = ctypes.c_int32(0)
+                stats6 = np.zeros(6, dtype=np.float32)
+                self.lib.cladon_msa_get_dims(ctypes.byref(out_N), ctypes.byref(out_M), _p_f32(stats6))
+                M = int(out_M.value)
+                aln_pos = np.empty((N, M), dtype=np.int32)
+                col_gamma = np.empty(M, dtype=np.float32)
+                if M > 0 and N > 0:
+                    self.lib.cladon_msa_copy_result(_p_i32(aln_pos), _p_f32(col_gamma))
 
-            unique_aligned: List[str] = []
-            for u in range(N):
-                seq_u = ds.unique_seqs[u]
-                row = aln_pos[u]
-                aln_u = "".join(seq_u[r] if r >= 0 else "-" for r in row)
-                if ds.alphabet == "rna":
-                    aln_u = aln_u.replace("T", "U")
-                unique_aligned.append(aln_u)
+                unique_aligned = []
+                for u in range(N):
+                    seq_u = ds.unique_seqs[u]
+                    row = aln_pos[u]
+                    aln_u = "".join(seq_u[r] if r >= 0 else "-" for r in row)
+                    if ds.alphabet == "rna":
+                        aln_u = aln_u.replace("T", "U")
+                    unique_aligned.append(aln_u)
+
             orig_aligned = [unique_aligned[ds.orig_to_unique[i]] for i in range(len(ds.orig_names))]
 
             mean_gamma = float(np.mean(col_gamma)) if M > 0 else 0.0

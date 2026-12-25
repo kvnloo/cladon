@@ -1,8 +1,8 @@
 cff-version: 1.2.0
 message: "If you use CLADON in your research, please cite it as below."
 title: "CLADON: Structure-Aware Multiple Sequence Alignment and Phylogenetic Tree Inference"
-version: 1.10.0
-date-released: 2026-12-23
+version: "1.11.0"
+date-released: 2026-12-24
 license: MIT
 authors:
   - family-names: Tarashansky
