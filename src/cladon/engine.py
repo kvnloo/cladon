@@ -5,6 +5,7 @@ import functools
 import hashlib
 import math
 import os
+from pathlib import Path
 import threading
 import platform
 import time
@@ -26,6 +27,7 @@ from .evo import (
 
 _LIB = None
 _LIB_LOCK = threading.Lock()
+_CUDA_TREE_LOCK = threading.Lock()
 
 
 def _load_native():
@@ -78,7 +80,7 @@ def _load_native_locked():
         c_f64_p, c_f64_p, c_f64_p, c_f64_p,
         ctypes.c_int,
         ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
-        ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
         c_i32_p, c_f32_p,
     ]
     lib.cladon_run_unified_msa.restype = ctypes.c_int
@@ -114,15 +116,56 @@ def _load_native_locked():
     lib.cladon_esm35_isa_level.argtypes = []
     lib.cladon_esm35_isa_level.restype = ctypes.c_int
 
+    lib.cladon_esm35_cuda_available.argtypes = [ctypes.c_char_p]
+    lib.cladon_esm35_cuda_available.restype = ctypes.c_int
+
+    lib.cladon_esm35_cuda_init.argtypes = [ctypes.c_char_p, c_f32_p, ctypes.c_int64, c_u16_p, ctypes.c_int64]
+    lib.cladon_esm35_cuda_init.restype = ctypes.c_int
+
+    lib.cladon_esm35_cuda_encode_batch.argtypes = [
+        ctypes.c_int, c_i64_p, c_u8_p, c_f32_p, c_f32_p, c_u16_p, c_f32_p
+    ]
+    lib.cladon_esm35_cuda_encode_batch.restype = ctypes.c_int
+
+    lib.cladon_esm35_cuda_vram_bytes.argtypes = []
+    lib.cladon_esm35_cuda_vram_bytes.restype = ctypes.c_int64
+
+    lib.cladon_msa_cuda_init.argtypes = [ctypes.c_char_p]
+    lib.cladon_msa_cuda_init.restype = ctypes.c_int
+
+    lib.cladon_msa_cuda_vram_bytes.argtypes = []
+    lib.cladon_msa_cuda_vram_bytes.restype = ctypes.c_int64
+
     _LIB = lib
     return lib
 
 
-def _load_cuda_tree():
-    """The optional local build exposes exactly the CPU tree ABI."""
-    from .build_native import tree_library
+def _has_cuda_driver() -> bool:
+    if os.name != "posix" or not os.path.exists("/dev/nvidiactl"):
+        return False
+    try:
+        ctypes.CDLL("libcuda.so.1")
+        return True
+    except OSError:
+        return False
 
+
+def _load_cuda_tree():
+    """Load (or compile once with g++ on editable checkouts when a GPU driver is present) the CUDA tree companion."""
+    from .build_native import build_cuda_tree, tree_library
+
+    pkg_dir = Path(__file__).resolve().parent
     path = tree_library()
+    if not path.is_file():
+        with _CUDA_TREE_LOCK:
+            path = tree_library()
+            if not path.is_file():
+                fb = pkg_dir / "data" / "cladon_phylo_cuda.fatbin"
+                if path.resolve().parent == (pkg_dir / "_native") and fb.is_file() and _has_cuda_driver():
+                    try:
+                        build_cuda_tree(verbose=False)
+                    except Exception:
+                        return None
     return _cuda_symbols(path) if path.is_file() else None
 
 
@@ -202,7 +245,6 @@ def _p_u16(arr: Optional[np.ndarray]):
     return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16))
 
 
-# Exact Student-t upper-tail survival probability P(T_df >= t_val) via regularized incomplete beta
 _HOMOLOGY_BLOCKS = 5
 _HOMOLOGY_MAX_PAIRS = 32
 
@@ -753,6 +795,15 @@ class Cladon:
             sketches = np.ascontiguousarray(_build_multiscale_sketches(N, offsets, aa_flat, q3, z_for_sketch, ds.alphabet), dtype=np.float32)
             D_emb = int(zp_f32.shape[1]) if zp_f32 is not None else (int(zp_f16.shape[1]) if zp_f16 is not None else 0)
             tot_res = int(offsets[-1])
+            use_gpu_msa = 0
+            if self.device in ("auto", "cuda"):
+                env_msa_fb = os.environ.get("CLADON_MSA_CUDA_FATBIN")
+                if env_msa_fb is not None:
+                    msa_fb = Path(env_msa_fb) if env_msa_fb.strip() else None
+                else:
+                    msa_fb = Path(__file__).resolve().parent / "data" / "cladon_msa_cuda.fatbin"
+                if msa_fb is not None and msa_fb.is_file() and int(self.lib.cladon_msa_cuda_init(os.fsencode(msa_fb))) == 1:
+                    use_gpu_msa = 1
             out_col = np.empty(max(1, tot_res), dtype=np.int32)
             stats6 = np.zeros(6, dtype=np.float32)
             M = int(self.lib.cladon_run_unified_msa(
@@ -765,7 +816,7 @@ class Cladon:
                 D_emb,
                 self._RHO_3DI, self._W_SEQ, self._W_3DI if is_prot else 0.0,
                 1.0 if is_prot else 0.0, self._W_PSSM if is_prot else 0.0,
-                self._CONSISTENCY_ROUNDS, self._REFINE_ROUNDS, 1,
+                self._CONSISTENCY_ROUNDS, self._REFINE_ROUNDS, 1, use_gpu_msa,
                 _p_i32(out_col), _p_f32(stats6),
             ))
             if M < 0:
@@ -1238,6 +1289,12 @@ class Cladon:
         if rc == 2 and lib is not self.lib:
             # Unsupported hardware or an allocation failure. Recompute from
             # the original alignment; never switch out a failed estimator.
+            if self.device == "cuda":
+                warnings.warn(
+                    "CUDA tree backend unavailable or out of GPU memory for device='cuda'; falling back to CPU.",
+                    UserWarning,
+                    stacklevel=2,
+                )
             lib = self.lib
             rc = lib.cladon_infer_tree(*tree_args)
         if rc != 0:

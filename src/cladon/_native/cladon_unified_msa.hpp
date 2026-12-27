@@ -14,6 +14,7 @@
 #include "cladon_phylo_core.hpp"
 #include "cladon_pair_engine.hpp"
 #include "cladon_msa_core.hpp"
+#include "cladon_msa_cuda_host.hpp"
 #include <queue>
 
 namespace cladon {
@@ -236,6 +237,7 @@ struct UnifiedSolver {
     int n_cons_rounds = 2;
     int n_ref_rounds = 2;
     int do_em_gaps = 1;
+    bool use_gpu_msa = false;
 
     vector<float> M_seq[2];     // [0]=near, [1]=far, size A_dim * A_dim
     vector<float> log_M_seq[2];
@@ -561,7 +563,26 @@ struct UnifiedSolver {
 
         const bool is_dna = (A_dim == 4);
         const bool want_emb = (!is_dna && w_emb > 0.0f && D_emb > 0 && (z32_flat || z16_flat));
-        const bool want_pssm = (!is_dna && w_pssm > 0.0f && qp_flat != nullptr);
+        const bool want_3di = (!is_dna && w_3di > 0.0f && !d3_near.empty());
+        const bool want_pssm = (!is_dna && w_pssm > 0.0f && !dp_scaled.empty());
+        if (use_gpu_msa) {
+            PairHMMParams gpu_prm = default_pair_hmm_params(is_dna);
+            if (cladon::msa_cuda::try_fit_em_gaps_gpu(
+                    K, bs, em_edges, offsets, aa_flat,
+                    want_3di ? q3_flat : nullptr,
+                    want_3di ? d3_near.data() : nullptr,
+                    want_3di ? d3_far.data() : nullptr,
+                    z32_flat, z16_flat,
+                    want_pssm ? qp_flat : nullptr,
+                    want_pssm ? dp_scaled.data() : nullptr,
+                    log_M_seq[0].data(), log_M_seq[1].data(),
+                    A_dim, D_emb, w_seq, w_3di, w_emb, w_pssm,
+                    want_emb, want_3di, want_pssm,
+                    eps2_kl_floor, default_pair_hmm_params(is_dna), gpu_prm, use_gpu_msa)) {
+                fitted_prm = gpu_prm;
+                return;
+            }
+        }
 
         vector<SharedEdgeChannels> sh_cache(em_edges.size());
         vector<int> sc_cache(em_edges.size(), 0);
@@ -1019,6 +1040,23 @@ struct UnifiedSolver {
             if (cells_e > 4000000.0) total_mega_cells += cells_e;
         }
 
+        vector<uint8_t> done_gpu(E, 0);
+        if (use_gpu_msa) {
+            cladon::msa_cuda::try_solve_core_pairs_gpu(
+                K, bs, offsets, aa_flat,
+                has_3di ? q3_flat : nullptr,
+                has_3di ? d3_near.data() : nullptr,
+                has_3di ? d3_far.data() : nullptr,
+                has_pssm ? qp_flat : nullptr,
+                has_pssm ? dp_scaled.data() : nullptr,
+                has_emb ? bs_emb.data() : nullptr,
+                bs_eoff, log_M_seq[0].data(), log_M_seq[1].data(),
+                A_dim, D_emb, w_seq, w_3di, w_emb, w_pssm,
+                has_emb, has_3di, has_pssm, gaps,
+                P, beta_vec, done_gpu, use_gpu_msa
+            );
+        }
+
 #ifdef _OPENMP
         #pragma omp parallel if (par)
 #endif
@@ -1039,6 +1077,11 @@ struct UnifiedSolver {
                 if (y * (y - 1) / 2 > e) --y;
                 const int x = e - y * (y - 1) / 2;
                 const int Lu = bs[x].len(), Lv = bs[y].len();
+                if (done_gpu[e]) {
+                    const int mn = std::max(1, std::min(Lu, Lv));
+                    acc[e] = (float)(pair_expected_matches(P[e], fw, buf, path) / (double)mn);
+                    continue;
+                }
                 if ((size_t)Lu * (size_t)Lv > 128000000ULL || ((size_t)Lu * (size_t)Lv > 4000000ULL && total_mega_cells > 512000000.0) || Lu <= 0 || Lv <= 0) {
                     float b_e = 1.0f;
                     eval_pair(bs[x], bs[y], P[e], b_e);
@@ -1925,6 +1968,25 @@ struct UnifiedSolver {
             }
         }
 
+        vector<uint8_t> done_gpu_q(rest.size(), 0);
+        if (use_gpu_msa) {
+            cladon::msa_cuda::try_place_onto_template_gpu(
+                segs, bb, bs, K, M, who, at, at_local, bs_eoff,
+                has_emb ? bs_emb_offsets.data() : nullptr,
+                core_w, sk_unit, D_sk, rest, offsets, aa_flat,
+                has_3di ? q3_flat : nullptr, z32_flat, z16_flat,
+                has_pssm ? qp_flat : nullptr,
+                has_3di ? d3_near.data() : nullptr,
+                has_3di ? d3_far.data() : nullptr,
+                has_pssm ? dp_scaled.data() : nullptr,
+                M_seq[0].data(), M_seq[1].data(),
+                A_dim, D_emb, w_seq, w_3di, w_emb, w_pssm,
+                has_emb, has_3di, has_pssm,
+                o1, o2, e1, e2, op, stay, q_del,
+                place, done_gpu_q, par, use_gpu_msa
+            );
+        }
+
 #ifdef _OPENMP
         #pragma omp parallel if (par)
 #endif
@@ -1945,6 +2007,7 @@ struct UnifiedSolver {
             #pragma omp for schedule(dynamic, 1)
 #endif
             for (int ri = 0; ri < (int)rest.size(); ++ri) {
+                if (done_gpu_q[ri]) continue;
                 const int seg_id = rest[ri];
                 const Seg& a = segs[seg_id];
                 const int L = a.len();

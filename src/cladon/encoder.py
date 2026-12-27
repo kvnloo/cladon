@@ -7,6 +7,7 @@ from __future__ import annotations
 import gc
 import os
 import threading
+import warnings
 from typing import Optional, Tuple
 import numpy as np
 
@@ -198,6 +199,8 @@ def _define_esm_net() -> None:
 _ESM_CACHE = {}
 _CPP_ESM_LOADED_PATH: Optional[str] = None
 _CPP_ESM_LOCK = threading.Lock()
+_CUDA_ESM_LOADED_KEY: Optional[Tuple[str, str]] = None
+_CUDA_ESM_LOCK = threading.Lock()
 
 
 def resolve_esm35_weights_path() -> Optional[str]:
@@ -359,6 +362,193 @@ def _load_pt_zip_tensors_no_torch(wpath: str) -> dict:
             else:
                 out[k] = np.ascontiguousarray(base[off : off + numel].reshape(shape))
         return out
+
+
+def resolve_esm35_cuda_fatbin_path() -> Optional[str]:
+    if "CLADON_ESM35_CUDA_FATBIN" in os.environ:
+        env_p = os.environ["CLADON_ESM35_CUDA_FATBIN"]
+        return env_p if (env_p and os.path.isfile(env_p)) else None
+    p = os.path.join(os.path.dirname(__file__), "data", "cladon_esm35_cuda.fatbin")
+    return p if os.path.isfile(p) else None
+
+
+def _extract_esm35_blobs_no_torch(wpath: str) -> Tuple[np.ndarray, np.ndarray]:
+    """Unpack CladonESM35 FP32/FP16 weight blobs directly from PKZIP without importing PyTorch."""
+    sd = _load_pt_zip_tensors_no_torch(wpath)
+
+    def _f32(key: str, n_el: int) -> np.ndarray:
+        a = np.ascontiguousarray(sd[key], dtype=np.float32).ravel()
+        if a.size != n_el:
+            raise ValueError(f"Weight {key} size {a.size} != {n_el}")
+        return a
+
+    def _u16_f16(arr: np.ndarray, n_el: int) -> np.ndarray:
+        a16 = np.ascontiguousarray(arr, dtype=np.float16).view(np.uint16).ravel()
+        if a16.size != n_el:
+            raise ValueError(f"Weight size {a16.size} != {n_el}")
+        return a16
+
+    inv_freq_f32 = (1.0 / (10000.0 ** (np.arange(0, 24, 2, dtype=np.float32) / 24.0))).astype(np.float32)
+    f32_parts = [
+        _f32("backbone.embeddings.word_embeddings.weight", 33 * 480),
+        inv_freq_f32,
+    ]
+    f16_parts = []
+    for l in range(12):
+        pfx = f"backbone.encoder.layer.{l}."
+        apfx = pfx + "attention.self."
+        if (apfx + "qkv.weight") in sd:
+            qkv_w = sd[apfx + "qkv.weight"]
+            qkv_b = sd[apfx + "qkv.bias"]
+        else:
+            qkv_w = np.concatenate([sd[apfx + "query.weight"], sd[apfx + "key.weight"], sd[apfx + "value.weight"]], axis=0)
+            qkv_b = np.concatenate([sd[apfx + "query.bias"], sd[apfx + "key.bias"], sd[apfx + "value.bias"]], axis=0)
+        f32_parts.extend([
+            _f32(pfx + "attention.LayerNorm.weight", 480),
+            _f32(pfx + "attention.LayerNorm.bias", 480),
+            np.ascontiguousarray(qkv_b, dtype=np.float32).ravel(),
+            _f32(pfx + "attention.output.dense.bias", 480),
+            _f32(pfx + "LayerNorm.weight", 480),
+            _f32(pfx + "LayerNorm.bias", 480),
+            _f32(pfx + "intermediate.dense.bias", 1920),
+            _f32(pfx + "output.dense.bias", 480),
+        ])
+        f16_parts.extend([
+            _u16_f16(qkv_w, 1440 * 480),
+            _u16_f16(sd[pfx + "attention.output.dense.weight"], 480 * 480),
+            _u16_f16(sd[pfx + "intermediate.dense.weight"], 1920 * 480),
+            _u16_f16(sd[pfx + "output.dense.weight"], 480 * 1920),
+        ])
+    f32_parts.extend([
+        _f32("backbone.encoder.emb_layer_norm_after.weight", 480),
+        _f32("backbone.encoder.emb_layer_norm_after.bias", 480),
+        _f32("head_3di.0.bias", 256),
+        _f32("head_3di.2.weight", 20 * 256),
+        _f32("head_3di.2.bias", 20),
+        _f32("head_pssm.0.bias", 256),
+        _f32("head_pssm.2.weight", 20 * 256),
+        _f32("head_pssm.2.bias", 20),
+    ])
+    f16_parts.extend([
+        _u16_f16(sd["head_3di.0.weight"], 256 * 480),
+        _u16_f16(sd["head_pssm.0.weight"], 256 * 480),
+    ])
+    del sd
+    gc.collect()
+    return np.ascontiguousarray(np.concatenate(f32_parts), dtype=np.float32), np.ascontiguousarray(np.concatenate(f16_parts), dtype=np.uint16)
+
+
+def _ensure_cuda_esm35(wpath: str, fb_path: str) -> bool:
+    """Initialize Zero-PyTorch dlopen('libcuda.so.1') Tensor-Core GPU weights once per process (thread-safe)."""
+    global _CUDA_ESM_LOADED_KEY
+    key = (wpath, fb_path)
+    if _CUDA_ESM_LOADED_KEY == key:
+        return True
+    with _CUDA_ESM_LOCK:
+        if _CUDA_ESM_LOADED_KEY == key:
+            return True
+        import ctypes
+        from .engine import _load_native
+        lib = _load_native()
+        fb_b = os.fsencode(fb_path)
+        if int(lib.cladon_esm35_cuda_available(fb_b)) != 1:
+            return False
+        f32_blob, f16_blob = _extract_esm35_blobs_no_torch(wpath)
+        rc = int(lib.cladon_esm35_cuda_init(
+            fb_b,
+            f32_blob.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            ctypes.c_int64(f32_blob.size),
+            f16_blob.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+            ctypes.c_int64(f16_blob.size),
+        ))
+        del f32_blob, f16_blob
+        gc.collect()
+        if rc != 0:
+            return False
+        _CUDA_ESM_LOADED_KEY = key
+        return True
+
+
+def encode_proteins_esm35_cuda(
+    offsets: np.ndarray,
+    aa_flat: np.ndarray,
+    weights_path: Optional[str] = None,
+    fatbin_path: Optional[str] = None,
+    mmap_dir: Optional[str] = None,
+) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, Optional[str]]]:
+    """Zero-PyTorch / Zero-Toolkit dlopen('libcuda.so.1') Tensor-Core GPU CladonESM35 encoder."""
+    import ctypes
+    from .engine import _load_native
+
+    wpath = weights_path or resolve_esm35_weights_path()
+    fb_path = fatbin_path or resolve_esm35_cuda_fatbin_path()
+    if wpath is None or fb_path is None:
+        return None
+    if not _ensure_cuda_esm35(wpath, fb_path):
+        return None
+    lib = _load_native()
+
+    N = len(offsets) - 1
+    tot = int(offsets[-1])
+    if N == 0 or tot == 0:
+        return (
+            np.empty((0, 20), dtype=np.float32),
+            np.empty((0, 480), dtype=np.float32),
+            np.empty((0, 20), dtype=np.float32),
+            None,
+        )
+
+    offs_c = np.ascontiguousarray(offsets, dtype=np.int64)
+    aa_c   = np.ascontiguousarray(aa_flat, dtype=np.uint8)
+    use_mmap_fp16 = (tot > 500_000)
+    mmap_path: Optional[str] = None
+    q3_out = np.empty((tot, 20), dtype=np.float32)
+    qp_out = np.empty((tot, 20), dtype=np.float32)
+
+    c_f32_p = ctypes.POINTER(ctypes.c_float)
+    c_u16_p = ctypes.POINTER(ctypes.c_uint16)
+    try:
+        if use_mmap_fp16:
+            import tempfile
+            tdir = mmap_dir or tempfile.gettempdir()
+            fd, mmap_path = tempfile.mkstemp(prefix="cladon_emb_", suffix=".f16", dir=tdir)
+            os.close(fd)
+            h_out = np.memmap(mmap_path, dtype=np.float16, mode="w+", shape=(tot, 480))
+            h_f32_ptr = c_f32_p()
+            h_f16_ptr = h_out.view(np.uint16).ctypes.data_as(c_u16_p)
+        else:
+            h_out = np.empty((tot, 480), dtype=np.float32)
+            h_f32_ptr = h_out.ctypes.data_as(c_f32_p)
+            h_f16_ptr = c_u16_p()
+
+        rc = int(lib.cladon_esm35_cuda_encode_batch(
+            int(N),
+            offs_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            aa_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            q3_out.ctypes.data_as(c_f32_p),
+            h_f32_ptr,
+            h_f16_ptr,
+            qp_out.ctypes.data_as(c_f32_p),
+        ))
+        if rc != 0:
+            h_out = None
+            if mmap_path and os.path.exists(mmap_path):
+                try:
+                    os.unlink(mmap_path)
+                except OSError:
+                    pass
+            return None
+        if use_mmap_fp16:
+            h_out.flush()
+        return q3_out, h_out, qp_out, mmap_path
+    except BaseException:
+        h_out = None
+        if mmap_path and os.path.exists(mmap_path):
+            try:
+                os.unlink(mmap_path)
+            except OSError:
+                pass
+        raise
 
 
 def _ensure_cpp_esm35(wpath: str) -> bool:
@@ -779,11 +969,31 @@ def encode_proteins_esm35(
         return encode_proteins_esm35_cpp(offsets, aa_flat, weights_path=wpath, mmap_dir=mmap_dir, precision_mode=1)
 
     if device == "auto":
-        if _has_local_gpu_node() and _ensure_torch() and torch.cuda.is_available():
-            return encode_proteins_esm35_torch(offsets, aa_flat, device="cuda", weights_path=wpath, mmap_dir=mmap_dir)
+        if _has_local_gpu_node():
+            res_cu = encode_proteins_esm35_cuda(offsets, aa_flat, weights_path=wpath, mmap_dir=mmap_dir)
+            if res_cu is not None:
+                return res_cu
+            if _ensure_torch() and torch.cuda.is_available():
+                return encode_proteins_esm35_torch(offsets, aa_flat, device="cuda", weights_path=wpath, mmap_dir=mmap_dir)
         return encode_proteins_esm35_cpp(offsets, aa_flat, weights_path=wpath, mmap_dir=mmap_dir, precision_mode=1)
 
-    # Explicit non-CPU torch device (e.g. "cuda", "cuda:0", "mps")
+    if device in ("cuda", "cuda:0") or device.startswith("cuda:"):
+        if device in ("cuda", "cuda:0"):
+            res_cu = encode_proteins_esm35_cuda(offsets, aa_flat, weights_path=wpath, mmap_dir=mmap_dir)
+            if res_cu is not None:
+                return res_cu
+        if _ensure_torch() and torch.cuda.is_available():
+            try:
+                return encode_proteins_esm35_torch(offsets, aa_flat, device=device, weights_path=wpath, mmap_dir=mmap_dir)
+            except RuntimeError:
+                pass
+        warnings.warn(
+            f"CUDA CladonESM35 encoder unavailable for device={device!r}; falling back to native CPU C++20 CladonESM35.",
+            UserWarning,
+            stacklevel=2,
+        )
+        return encode_proteins_esm35_cpp(offsets, aa_flat, weights_path=wpath, mmap_dir=mmap_dir, precision_mode=1)
+
     if _ensure_torch():
         return encode_proteins_esm35_torch(offsets, aa_flat, device=device, weights_path=wpath, mmap_dir=mmap_dir)
     return None

@@ -5,6 +5,7 @@
 #include "cladon_tree_search.hpp"
 #include "cladon_unified_msa.hpp"
 #include "cladon_esm35_cpu.hpp"
+#include "cladon_esm35_cuda_host.hpp"
 #include <atomic>
 #include <mutex>
 #include <memory>
@@ -674,6 +675,7 @@ int cladon_run_unified_msa(
     int n_consistency_rounds,
     int n_refine_rounds,
     int do_em_gaps,
+    int use_gpu_msa,
     int32_t* out_col,
     float* out_stats6
 ) {
@@ -698,6 +700,7 @@ int cladon_run_unified_msa(
         solver.n_cons_rounds = n_consistency_rounds;
         solver.n_ref_rounds = n_refine_rounds;
         solver.do_em_gaps = do_em_gaps;
+    solver.use_gpu_msa = (use_gpu_msa != 0);
         if (N > 0) {
             solver.init_models(
                 pi_seq, ev_seq, U_seq, Uinv_seq,
@@ -1239,6 +1242,61 @@ int cladon_esm35_encode_batch(
 int cladon_esm35_isa_level() {
     try {
         return cladon::esm35_cpu::detect_isa();
+    } catch (...) {
+        return 0;
+    }
+}
+
+int cladon_esm35_cuda_available(const char* fatbin_path) {
+    try {
+        return cladon::esm35_cuda::cuda_available(fatbin_path);
+    } catch (...) {
+        return 0;
+    }
+}
+
+int cladon_esm35_cuda_init(
+    const char* fatbin_path,
+    const float* f32_blob, int64_t n_f32,
+    const uint16_t* f16_blob, int64_t n_f16
+) {
+    try {
+        return cladon::esm35_cuda::init_weights(fatbin_path, f32_blob, n_f32, f16_blob, n_f16);
+    } catch (...) {
+        return -99;
+    }
+}
+
+int cladon_esm35_cuda_encode_batch(
+    int N, const int64_t* offsets, const uint8_t* aa_flat,
+    float* out_q3, float* out_h_f32, uint16_t* out_h_f16, float* out_qp
+) {
+    try {
+        return cladon::esm35_cuda::encode_batch(N, offsets, aa_flat, out_q3, out_h_f32, out_h_f16, out_qp);
+    } catch (...) {
+        return -99;
+    }
+}
+
+int64_t cladon_esm35_cuda_vram_bytes() {
+    try {
+        return cladon::esm35_cuda::allocated_vram_bytes();
+    } catch (...) {
+        return 0;
+    }
+}
+
+int cladon_msa_cuda_init(const char* fatbin_path) {
+    try {
+        return cladon::msa_cuda::init_module(fatbin_path);
+    } catch (...) {
+        return 0;
+    }
+}
+
+int64_t cladon_msa_cuda_vram_bytes() {
+    try {
+        return cladon::msa_cuda::allocated_vram_bytes();
     } catch (...) {
         return 0;
     }

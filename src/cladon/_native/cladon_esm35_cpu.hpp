@@ -41,6 +41,7 @@
 #endif
 #if CLADON_ESM_X86
 #include <immintrin.h>
+#include <cpuid.h>
 #define CLADON_ESM_AVX512_BF16 __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,avx512bf16,avx2,fma,f16c"))) static
 #define CLADON_ESM_AVX512      __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,avx2,fma,f16c"))) static
 #define CLADON_ESM_AVX2        __attribute__((target("avx2,fma,f16c"))) static
@@ -75,16 +76,28 @@ static constexpr uint8_t AA_TO_ESM[21] = {
 static inline int detect_isa() {
 #if CLADON_ESM_X86
     static const int lv = [] {
-        const bool has_avx2 = __builtin_cpu_supports("avx2")
-                           && __builtin_cpu_supports("fma")
-                           && __builtin_cpu_supports("f16c");
-        if (!has_avx2) return 1;
-        const bool has_512 = __builtin_cpu_supports("avx512f")
-                          && __builtin_cpu_supports("avx512bw")
-                          && __builtin_cpu_supports("avx512vl")
-                          && __builtin_cpu_supports("avx512dq");
-        if (!has_512) return 3;
-        if (__builtin_cpu_supports("avx512bf16")) return 5;
+        unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+        if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) return 1;
+        const bool osxsave = (ecx & (1u << 27)) != 0;
+        const bool avx     = (ecx & (1u << 28)) != 0;
+        const bool fma     = (ecx & (1u << 12)) != 0;
+        const bool f16c    = (ecx & (1u << 29)) != 0;
+        if (!(osxsave && avx && fma && f16c)) return 1;
+        unsigned int xcr0_lo = 0, xcr0_hi = 0;
+        __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
+        if ((xcr0_lo & 0x6u) != 0x6u) return 1; // XMM + YMM OS state
+        unsigned int max_leaf = __get_cpuid_max(0, nullptr);
+        if (max_leaf < 7) return 1;
+        __cpuid_count(7, 0, eax, ebx, ecx, edx);
+        if ((ebx & (1u << 5)) == 0) return 1;   // AVX2
+        if ((xcr0_lo & 0xE6u) != 0xE6u) return 3; // ZMM OS state required for AVX-512
+        const unsigned int avx512_mask = (1u << 16) | (1u << 17) | (1u << 30) | (1u << 31); // F, DQ, BW, VL
+        if ((ebx & avx512_mask) != avx512_mask) return 3;
+        const unsigned int subleaves = eax;
+        if (subleaves >= 1) {
+            __cpuid_count(7, 1, eax, ebx, ecx, edx);
+            if ((eax & (1u << 5)) != 0) return 5; // AVX512_BF16
+        }
         return 4;
     }();
     return lv;

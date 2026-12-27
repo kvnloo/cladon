@@ -1147,7 +1147,7 @@ template<int LEVEL> struct EngineKernel {
         if (M <= 0 || L <= 0) return 0.0;
 
         const double max_te = std::max(ts.e1, ts.e2);
-        const double tpl_h_span = (double)std::max(M, L) * ((max_te > 1e-12) ? -std::log(max_te) : 30.0);
+        const double tpl_h_span = (double)L * ((max_te > 1e-12) ? -std::log(max_te) : 30.0);
         if (tpl_h_span >= 450.0 || ts.e1 < 1e-6 || ts.e2 < 1e-6) {
             return sum_template_log_checkpointed(M, L, eval_strip, ts, least, out, col_mass, w);
         }
