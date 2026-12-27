@@ -11,413 +11,420 @@
 // Comparing the inferred tree with its neighbours at the branch alone would not do: the better the search, the more trees it has
 // compared, and the clearer the winner beats its neighbours, even on random sequences. Equally good trees are then found elsewhere.
 // =================================================================================================
-#include "cladon_ratio_engine.hpp"
+#include "cladon_tree_engine.hpp"
 
 #include <bitset>
-#include <map>
-#include <variant>
 
 namespace cladon {
 namespace pathml {
 
-// How often every site pattern occurs in each resampled alignment, for a window of patterns.
-// Pure OpenMP-free AVX2 (zero-FMA) 8-row x [bp0..bp1) micro-kernel:
-// Keeping `#pragma omp parallel for` OUTSIDE `CLADON_WIDE` prevents GCC from outlining `_omp_fn` without `target("avx2,popcnt")`!
-template<int NCOLS, bool ACCUMULATE>
-CLADON_INLINE void resample_panel_8x16_impl(
-    const float* __restrict X, int ldX, const float* __restrict T_full, float* __restrict Y,
-    int k0, int rk, int bp0, int bp1, int width
-) {
-    if (rk == 8) {
-        const float* x0 = X + (size_t)(k0 + 0) * ldX;
-        const float* x1 = X + (size_t)(k0 + 1) * ldX;
-        const float* x2 = X + (size_t)(k0 + 2) * ldX;
-        const float* x3 = X + (size_t)(k0 + 3) * ldX;
-        const float* x4 = X + (size_t)(k0 + 4) * ldX;
-        const float* x5 = X + (size_t)(k0 + 5) * ldX;
-        const float* x6 = X + (size_t)(k0 + 6) * ldX;
-        const float* x7 = X + (size_t)(k0 + 7) * ldX;
-        int bv = bp0;
-        for (; bv + 1 < bp1; bv += 2) {
-            Floats a00{}, a01{}, a10{}, a11{}, a20{}, a21{}, a30{}, a31{}, a40{}, a41{}, a50{}, a51{}, a60{}, a61{}, a70{}, a71{};
-            if constexpr (ACCUMULATE) {
-                std::memcpy(&a00, Y+(size_t)(k0+0)*NCOLS+bv*8, 32); std::memcpy(&a01, Y+(size_t)(k0+0)*NCOLS+(bv+1)*8, 32);
-                std::memcpy(&a10, Y+(size_t)(k0+1)*NCOLS+bv*8, 32); std::memcpy(&a11, Y+(size_t)(k0+1)*NCOLS+(bv+1)*8, 32);
-                std::memcpy(&a20, Y+(size_t)(k0+2)*NCOLS+bv*8, 32); std::memcpy(&a21, Y+(size_t)(k0+2)*NCOLS+(bv+1)*8, 32);
-                std::memcpy(&a30, Y+(size_t)(k0+3)*NCOLS+bv*8, 32); std::memcpy(&a31, Y+(size_t)(k0+3)*NCOLS+(bv+1)*8, 32);
-                std::memcpy(&a40, Y+(size_t)(k0+4)*NCOLS+bv*8, 32); std::memcpy(&a41, Y+(size_t)(k0+4)*NCOLS+(bv+1)*8, 32);
-                std::memcpy(&a50, Y+(size_t)(k0+5)*NCOLS+bv*8, 32); std::memcpy(&a51, Y+(size_t)(k0+5)*NCOLS+(bv+1)*8, 32);
-                std::memcpy(&a60, Y+(size_t)(k0+6)*NCOLS+bv*8, 32); std::memcpy(&a61, Y+(size_t)(k0+6)*NCOLS+(bv+1)*8, 32);
-                std::memcpy(&a70, Y+(size_t)(k0+7)*NCOLS+bv*8, 32); std::memcpy(&a71, Y+(size_t)(k0+7)*NCOLS+(bv+1)*8, 32);
-            }
-            for (int c = 0; c < width; ++c) {
-                const float* tp = T_full + (size_t)c * NCOLS + bv * 8;
-                Floats t0, t1;
-                std::memcpy(&t0, tp, 32);
-                std::memcpy(&t1, tp + 8, 32);
-                const float v0 = x0[c], v1 = x1[c], v2 = x2[c], v3 = x3[c], v4 = x4[c], v5 = x5[c], v6 = x6[c], v7 = x7[c];
-                a00 += t0 * v0; a01 += t1 * v0;
-                a10 += t0 * v1; a11 += t1 * v1;
-                a20 += t0 * v2; a21 += t1 * v2;
-                a30 += t0 * v3; a31 += t1 * v3;
-                a40 += t0 * v4; a41 += t1 * v4;
-                a50 += t0 * v5; a51 += t1 * v5;
-                a60 += t0 * v6; a61 += t1 * v6;
-                a70 += t0 * v7; a71 += t1 * v7;
-            }
-            std::memcpy(Y+(size_t)(k0+0)*NCOLS+bv*8, &a00, 32); std::memcpy(Y+(size_t)(k0+0)*NCOLS+(bv+1)*8, &a01, 32);
-            std::memcpy(Y+(size_t)(k0+1)*NCOLS+bv*8, &a10, 32); std::memcpy(Y+(size_t)(k0+1)*NCOLS+(bv+1)*8, &a11, 32);
-            std::memcpy(Y+(size_t)(k0+2)*NCOLS+bv*8, &a20, 32); std::memcpy(Y+(size_t)(k0+2)*NCOLS+(bv+1)*8, &a21, 32);
-            std::memcpy(Y+(size_t)(k0+3)*NCOLS+bv*8, &a30, 32); std::memcpy(Y+(size_t)(k0+3)*NCOLS+(bv+1)*8, &a31, 32);
-            std::memcpy(Y+(size_t)(k0+4)*NCOLS+bv*8, &a40, 32); std::memcpy(Y+(size_t)(k0+4)*NCOLS+(bv+1)*8, &a41, 32);
-            std::memcpy(Y+(size_t)(k0+5)*NCOLS+bv*8, &a50, 32); std::memcpy(Y+(size_t)(k0+5)*NCOLS+(bv+1)*8, &a51, 32);
-            std::memcpy(Y+(size_t)(k0+6)*NCOLS+bv*8, &a60, 32); std::memcpy(Y+(size_t)(k0+6)*NCOLS+(bv+1)*8, &a61, 32);
-            std::memcpy(Y+(size_t)(k0+7)*NCOLS+bv*8, &a70, 32); std::memcpy(Y+(size_t)(k0+7)*NCOLS+(bv+1)*8, &a71, 32);
-        }
-        if (bv < bp1) {
-            Floats a0{}, a1{}, a2{}, a3{}, a4{}, a5{}, a6{}, a7{};
-            if constexpr (ACCUMULATE) {
-                std::memcpy(&a0, Y+(size_t)(k0+0)*NCOLS+bv*8, 32); std::memcpy(&a1, Y+(size_t)(k0+1)*NCOLS+bv*8, 32);
-                std::memcpy(&a2, Y+(size_t)(k0+2)*NCOLS+bv*8, 32); std::memcpy(&a3, Y+(size_t)(k0+3)*NCOLS+bv*8, 32);
-                std::memcpy(&a4, Y+(size_t)(k0+4)*NCOLS+bv*8, 32); std::memcpy(&a5, Y+(size_t)(k0+5)*NCOLS+bv*8, 32);
-                std::memcpy(&a6, Y+(size_t)(k0+6)*NCOLS+bv*8, 32); std::memcpy(&a7, Y+(size_t)(k0+7)*NCOLS+bv*8, 32);
-            }
-            for (int c = 0; c < width; ++c) {
-                const float* tp = T_full + (size_t)c * NCOLS + bv * 8;
-                Floats t0; std::memcpy(&t0, tp, 32);
-                a0 += t0 * x0[c]; a1 += t0 * x1[c]; a2 += t0 * x2[c]; a3 += t0 * x3[c];
-                a4 += t0 * x4[c]; a5 += t0 * x5[c]; a6 += t0 * x6[c]; a7 += t0 * x7[c];
-            }
-            std::memcpy(Y+(size_t)(k0+0)*NCOLS+bv*8, &a0, 32); std::memcpy(Y+(size_t)(k0+1)*NCOLS+bv*8, &a1, 32);
-            std::memcpy(Y+(size_t)(k0+2)*NCOLS+bv*8, &a2, 32); std::memcpy(Y+(size_t)(k0+3)*NCOLS+bv*8, &a3, 32);
-            std::memcpy(Y+(size_t)(k0+4)*NCOLS+bv*8, &a4, 32); std::memcpy(Y+(size_t)(k0+5)*NCOLS+bv*8, &a5, 32);
-            std::memcpy(Y+(size_t)(k0+6)*NCOLS+bv*8, &a6, 32); std::memcpy(Y+(size_t)(k0+7)*NCOLS+bv*8, &a7, 32);
-        }
-    } else {
-        const int b0 = bp0 * 8, b1 = bp1 * 8;
-        for (int r = 0; r < rk; ++r) {
-            const float* xr = X + (size_t)(k0 + r) * ldX;
-            float* yr = Y + (size_t)(k0 + r) * NCOLS;
-            if constexpr (!ACCUMULATE) std::fill(yr + b0, yr + b1, 0.0f);
-            for (int c = 0; c < width; ++c) {
-                const float xv = xr[c];
-                const float* tr = T_full + (size_t)c * NCOLS;
-                for (int b = b0; b < b1; ++b) yr[b] += tr[b] * xv;
-            }
-        }
-    }
-}
-template<int NCOLS, bool ACCUMULATE>
-CLADON_WIDE __attribute__((noinline)) void resample_panel_8x16_wide(
-    const float* X, int ldX, const float* T_full, float* Y, int k0, int rk, int bp0, int bp1, int width
-) {
-    resample_panel_8x16_impl<NCOLS, ACCUMULATE>(X, ldX, T_full, Y, k0, rk, bp0, bp1, width);
-}
-template<int NCOLS, bool ACCUMULATE>
-__attribute__((noinline)) void resample_panel_8x16_base(
-    const float* X, int ldX, const float* T_full, float* Y, int k0, int rk, int bp0, int bp1, int width
-) {
-    resample_panel_8x16_impl<NCOLS, ACCUMULATE>(X, ldX, T_full, Y, k0, rk, bp0, bp1, width);
-}
-template<int NCOLS, bool ACCUMULATE>
-inline void resample_gemm_full(const float* X, int ldX, const float* T_full, float* Y, int rows, int width) {
-    static_assert(NCOLS % 8 == 0, "NCOLS must be multiple of 8");
-    constexpr int NV = NCOLS / 8;
-    constexpr int BV_STEP = 8;
-    const int n_kblocks = (rows + 7) / 8;
-    const int n_bpanels = (NV + BV_STEP - 1) / BV_STEP;
-    const int tot_work  = n_kblocks * n_bpanels;
-    const auto fn = wide_cpu() ? resample_panel_8x16_wide<NCOLS, ACCUMULATE> : resample_panel_8x16_base<NCOLS, ACCUMULATE>;
-    #pragma omp parallel for schedule(static)
-    for (int wid = 0; wid < tot_work; ++wid) {
-        const int k0 = (wid / n_bpanels) * 8;
-        const int bp0 = (wid % n_bpanels) * BV_STEP;
-        const int bp1 = std::min(NV, bp0 + BV_STEP);
-        const int rk = std::min(8, rows - k0);
-        fn(X, ldX, T_full, Y, k0, rk, bp0, bp1, width);
-    }
+// 1,112 is the least even panel size attaining the existing worst-case
+// Bernoulli standard error target of 0.015. It is not a stopping budget.
+inline constexpr int DRAWS = 1112;
+
+// Used by the topology fingerprint in tree fusion, not for resampling.
+inline uint64_t scramble(uint64_t x) {
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
 }
 
-struct Resampling {
-    AlignedArray<float> fcounts;
-    static constexpr int DRAWS = SUPPORT_DRAWS;
-    static constexpr int EXACT = 65536;      // sites up to which counts are multinomial; longer alignments use Poisson counts
-    static constexpr int WINDOW = 32768;     // patterns held at a time once counts are independent
-    const vector<int>& weight;
-    int patterns, window;
-    int64_t sites = 0;
-    std::variant<vector<uint8_t>, vector<uint16_t>, vector<float>> counts;   // [pattern in the window][draw]
-    vector<double> keep;                     // alias table for multinomial draws
-    vector<int> other;
-    vector<uint64_t> state;
+// Inverse binomial CDF at a quadrature ordinate. Reflect the larger side
+// to work on the short tail. The ratio of successive masses is exact in
+// real arithmetic. If the first mass would underflow, normalize around
+// the mode instead; neither path approximates the distribution by a normal.
+struct Binomial {
+    int w, total;
+    bool reverse;
+    double odds, log_zero;
 
-    explicit Resampling(const vector<int>& w) : weight(w), patterns((int)w.size()), window(patterns), state(DRAWS) {
-        for (int x : w) sites += x;
-        if (sites > EXACT) window = std::min(patterns, WINDOW);
-        const size_t size = (size_t)window * DRAWS;
-#ifndef CLADON_CUDA
-        fcounts.size(size);
-        // Preserve active variant type (Count quantization) with zero duplicate CPU buffer allocation.
-        if (sites <= UINT8_MAX) counts.emplace<0>(0);
-        else if (sites <= UINT16_MAX) counts.emplace<1>(0);
-        else counts.emplace<2>(0);
-#else
-        if (sites <= UINT8_MAX) counts.emplace<0>(size);
-        else if (sites <= UINT16_MAX) counts.emplace<1>(size);
-        else counts.emplace<2>(size);
-#endif
-        restart();
-        if (sites > EXACT) return;
-        keep.resize(patterns);
-        other.resize(patterns);
-        vector<int> low, high;
-        for (int c = 0; c < patterns; ++c) {
-            keep[c] = (double)w[c] / (double)sites * patterns;
-            other[c] = c;
-            (keep[c] < 1.0 ? low : high).push_back(c);
-        }
-        while (!low.empty() && !high.empty()) {
-            const int a = low.back(), b = high.back();
-            low.pop_back(); high.pop_back();
-            other[a] = b;
-            keep[b] = keep[b] + keep[a] - 1.0;
-            (keep[b] < 1.0 ? low : high).push_back(b);
-        }
-        for (int c : low) keep[c] = 1.0;
-        for (int c : high) keep[c] = 1.0;
-    }
-    // CLADON_SUPPORT_SEED selects another independent set of random numbers.
-    void restart() {
-        const char* s = std::getenv("CLADON_SUPPORT_SEED");
-        const uint64_t seed = 0x9E3779B97F4A7C15ULL ^ (s ? std::strtoull(s, nullptr, 10) * 0xBF58476D1CE4E5B9ULL : 0);
-        for (int b = 0; b < DRAWS; ++b) state[b] = seed ^ ((uint64_t)(b + 1) * 0xD1B54A32D192ED03ULL);
-    }
-    static uint64_t next(uint64_t& x) {
-        uint64_t z = (x += 0x9E3779B97F4A7C15ULL);
-        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-        return z ^ (z >> 31);
-    }
-    static double uniform(uint64_t& x) { return (double)(next(x) >> 11) * (1.0 / 9007199254740992.0); }
+    Binomial(int weight, int sum) : w(std::min(weight, sum - weight)), total(sum), reverse(weight > w),
+        odds(total > w ? (double)w / (total - w) : 0.0), log_zero(total > 0 ? std::log1p(-(double)w / total) : 0.0) {}
 
-    // Draws the counts of patterns [from, from + size).
-    void load(int from, int size) {
-        std::visit([&](auto& table) {
-            using Count = typename std::decay_t<decltype(table)>::value_type;
-            #pragma omp parallel
-            {
-                vector<float> row(size);
-                #pragma omp for schedule(static)
-                for (int b = 0; b < DRAWS; ++b) {
-                    uint64_t& x = state[b];
-                    if (sites <= EXACT) {
-                        std::fill(row.begin(), row.end(), 0.0f);
-                        for (int64_t j = 0; j < sites; ++j) {
-                            const int c = (int)(next(x) % (uint64_t)patterns);
-                            row[uniform(x) < keep[c] ? c : other[c]] += 1.0f;
-                        }
-                    } else {
-                        for (int c = 0; c < size; ++c) {
-                            const double mean = weight[from + c];
-                            if (mean < 30.0) {
-                                const double stop = std::exp(-mean);
-                                double product = 1.0;
-                                int k = 0;
-                                do { ++k; product *= std::max(1e-16, uniform(x)); } while (product > stop);
-                                row[c] = (float)(k - 1);
-                            } else {
-                                const double u = std::max(1e-16, uniform(x)), v = uniform(x);
-                                row[c] = (float)std::max(0.0, std::round(mean + std::sqrt(mean) * std::sqrt(-2.0 * std::log(u)) * std::cos(6.283185307179586 * v)));
-                            }
-                        }
-                    }
-                    float* fc = fcounts.get();
-                    if (fc) {
-                        for (int c = 0; c < size; ++c) fc[(size_t)c * DRAWS + b] = (float)(Count)row[c];
-                    } else {
-                        for (int c = 0; c < size; ++c) table[(size_t)c * DRAWS + b] = (Count)row[c];
-                    }
-                }
+    int quantile(int n, double u, vector<double>& masses) const {
+        if (!w || !n) return reverse ? n : 0;
+        if (reverse) u = 1.0 - u;
+        auto below = [&](double x) { return reverse ? x <= u : x < u; };
+        const double first = n * log_zero;
+        int k = 0;
+        if (first >= std::log(std::numeric_limits<double>::min())) {
+            double mass = std::exp(first), sum = mass;
+            while (k < n && below(sum)) {
+                mass *= odds * (n - k) / (k + 1);
+                sum += mass;
+                ++k;
             }
-        }, counts);
-    }
-
-    // sum[draw] += counts * x over the window's patterns
-    template<class Count> CLADON_INLINE void add_impl(const Count* line, const float* x, int size, float* sum) {
-        for (int c = 0; c < size; ++c, line += DRAWS)
-            for (int b = 0; b < DRAWS; ++b) sum[b] += (float)line[b] * x[c];
-    }
-    template<class Count> CLADON_WIDE void add_wide(const Count* line, const float* x, int size, float* sum) { add_impl(line, x, size, sum); }
-    void add(const float* x, int size, float* sum) const {
-        if (const float* fc = fcounts.get()) {
-            if (wide_cpu()) add_wide(fc, x, size, sum); else add_impl(fc, x, size, sum);
-            return;
+        } else {
+            const int mode = (int)((uint64_t(n) + 1) * w / total);
+            double sum = 1.0, mass = 1.0;
+            masses.clear();
+            masses.push_back(1.0);
+            k = mode;
+            while (k > 0) {
+                mass *= k / (odds * (n - k + 1));
+                if (sum + mass == sum) break;
+                sum += mass;
+                masses.push_back(mass);
+                --k;
+            }
+            std::reverse(masses.begin(), masses.end());
+            mass = 1.0;
+            for (int j = mode; j < n; ++j) {
+                mass *= odds * (n - j) / (j + 1);
+                if (sum + mass == sum) break;
+                sum += mass;
+                masses.push_back(mass);
+            }
+            u *= sum;
+            double acc = 0.0;
+            for (double x : masses) {
+                acc += x;
+                if (!below(acc)) break;
+                ++k;
+            }
         }
-        std::visit([&](const auto& table) { if (wide_cpu()) add_wide(table.data(), x, size, sum); else add_impl(table.data(), x, size, sum); }, counts);
+        return reverse ? n - k : k;
     }
 };
 
-// Damped Newton steps to the best lengths of a rearranged tree.
+// The square roots of distinct square-free integers > 1, together with
+// one, are rationally independent. Thus b^2 times this vector, modulo one,
+// is equidistributed by Weyl's criterion. Replacing each marginal by its
+// stratum midpoint preserves that limit and balances rare counts. Store
+// fractional turns in unsigned fixed point: wraparound implements mod 1.
+inline vector<uint64_t> rotations(size_t dimensions) {
+    vector<bool> free(2 * dimensions + 2, true);
+    for (size_t i = 2; i * i < free.size(); ++i)
+        for (size_t j = i * i; j < free.size(); j += i * i) free[j] = false;
+    vector<uint64_t> alpha;
+    alpha.reserve(dimensions);
+    for (size_t i = 2; i < free.size() && alpha.size() < dimensions; ++i) if (free[i]) {
+        const double x = std::sqrt((double)i);
+        alpha.push_back((uint64_t)((x - std::floor(x)) * 0x1p64));
+    }
+    require(alpha.size() == dimensions, "too few square-free coordinates");
+    return alpha;
+}
+
+// Y[k][b] += sum over sites c of X[k][c] * count(c, b), for all rows k and draws b. row_of(c) gives the counts of site c. The sums run over the sites
+// in order, so they do not depend on how the work is cut.
+template<class X> CLADON_INLINE void add_counts_impl(const float* x, size_t stride, const float* count, int sites, float* y, size_t width, int rows) {
+    using F = typename X::F;
+    constexpr int N = sizeof(F) / 4, R = N == 16 ? 12 : 6;                      // rows held in registers together, two vectors each
+    auto load = [](const float* p) __attribute__((always_inline)) { F v; std::memcpy(&v, p, sizeof v); return v; };
+    int k = 0;
+    auto block = [&]<int B>(std::integral_constant<int, B>) __attribute__((always_inline)) {
+        for (; k + B <= rows; k += B) {
+            F s[B][2];
+            for (int i = 0; i < B; ++i) { s[i][0] = load(y + (k + i) * width); s[i][1] = load(y + (k + i) * width + N); }
+            for (int c = 0; c < sites; ++c) {
+                const F p = load(count + (size_t)c * 2 * N), q = load(count + (size_t)c * 2 * N + N);
+                for (int i = 0; i < B; ++i) { const F v = F{} + x[(k + i) * stride + c]; s[i][0] = X::fused(v, p, s[i][0]); s[i][1] = X::fused(v, q, s[i][1]); }
+            }
+            for (int i = 0; i < B; ++i) { std::memcpy(y + (k + i) * width, &s[i][0], sizeof(F)); std::memcpy(y + (k + i) * width + N, &s[i][1], sizeof(F)); }
+        }
+    };
+    block(std::integral_constant<int, R>{});
+    block(std::integral_constant<int, 1>{});
+}
+CLADON_ZMM void add_counts_zmm(const float* x, size_t stride, const float* count, int sites, float* y, size_t width, int rows) { add_counts_impl<Zmm>(x, stride, count, sites, y, width, rows); }
+CLADON_YMM void add_counts_ymm(const float* x, size_t stride, const float* count, int sites, float* y, size_t width, int rows) { add_counts_impl<Ymm>(x, stride, count, sites, y, width, rows); }
+static inline void add_counts_base(const float* x, size_t stride, const float* count, int sites, float* y, size_t width, int rows) { add_counts_impl<Plain>(x, stride, count, sites, y, width, rows); }
+
+// Stream the multinomial Rosenblatt transform in canonical pattern order.
+// Conditional on n unassigned sites, a pattern of weight w receives a
+// Binomial(n, w / remaining weight) count, and the last takes the remainder.
+// Every resampled alignment therefore has exactly the original length.
+struct Resampling {
+    static constexpr int WINDOW = 32768, WIDTH = (DRAWS + 31) / 32 * 32;
+    const vector<int>& weight;
+    const int patterns, window, sites;
+    const vector<uint64_t> alpha;
+    int from = -1, total = 0;
+    size_t offset = 0, strata = DRAWS;
+    vector<int> remaining, place;
+    Array<uint8_t> rare;
+    Array<int> frequent;      // exact counts through INT_MAX; cast only in the likelihood sum
+
+    static int sum_sites_checked(const vector<int>& w) {
+        int64_t total_sites = 0;
+        for (int v : w) {
+            require(v >= 0, "negative site multiplicity");
+            total_sites += (int64_t)v;
+            require(total_sites <= (int64_t)std::numeric_limits<int>::max(), "alignment exceeds native 32-bit site count range");
+        }
+        return (int)total_sites;
+    }
+
+    explicit Resampling(const vector<int>& w) : weight(w), patterns((int)w.size()), window(std::min(patterns, WINDOW)),
+        sites(sum_sites_checked(w)), alpha(rotations(w.size())), remaining(DRAWS), place(patterns) {}
+
+    void panel(size_t k, size_t panels) {
+        offset = k * DRAWS;
+        strata = panels * DRAWS;
+        from = -1;
+    }
+
+    void hold(int first) {
+        if (first == from) return;
+        if (first == 0) {
+            total = sites;
+            std::fill(remaining.begin(), remaining.end(), sites);
+        } else require(first == from + window, "nonconsecutive integration windows");
+        from = first;
+        const int size = std::min(window, patterns - first);
+        rare.clear(); frequent.clear();
+        rare.reserve((size_t)size * WIDTH);
+        constexpr int TILE = 256;                     // scratch storage only
+        const int depth = std::min(size, TILE);
+        vector<double> u((size_t)depth * DRAWS);
+        vector<int> table((size_t)depth * DRAWS);
+        vector<Binomial> laws;
+        for (int start = 0; start < size; start += TILE) {
+            const int count = std::min(TILE, size - start);
+            laws.clear();
+            for (int c = 0; c < count; ++c) {
+                const int w = weight[first + start + c];
+                laws.emplace_back(w, total);
+                total -= w;
+            }
+            #pragma omp parallel
+            {
+                // The leading bits partition a turn into as many bins as
+                // the next power of two above the rule size. Resolve the
+                // order within each bin exactly, breaking ties by index.
+                using Point = std::pair<uint64_t, size_t>;
+                const int bits = std::bit_width(strata - 1);
+                const size_t bins = size_t(1) << bits;
+                vector<Point> order(strata);
+                vector<uint64_t> turn(strata);
+                vector<size_t> begin(bins + 1);
+                #pragma omp for schedule(static)
+                for (int c = 0; c < count; ++c) {
+                    const uint64_t a = alpha[first + start + c];
+                    const uint64_t idx = (uint64_t)(first + start + c) + 1;
+                    const uint64_t g1 = idx * 0xC13FA9A902A6328FULL, g2 = idx * 0x91E10DA5C79E7B1DULL;
+                    std::fill(begin.begin(), begin.end(), 0);
+                    for (size_t b = 0; b < strata; ++b) {
+                        const uint64_t t = b + 1;
+                        turn[b] = ((g2 * t + a) * t + g1) * t;
+                        ++begin[turn[b] >> (64 - bits)];
+                    }
+                    std::partial_sum(begin.begin(), begin.end(), begin.begin());
+                    for (size_t b = 0; b < strata; ++b) order[--begin[turn[b] >> (64 - bits)]] = {turn[b], b};
+                    for (size_t j = 0; j < bins; ++j) {
+                        if (begin[j + 1] - begin[j] > 1) std::sort(order.begin() + begin[j], order.begin() + begin[j + 1]);
+                    }
+                    for (size_t i = 0; i < strata; ++i) {
+                        const size_t b = order[i].second - offset;
+                        if (b < DRAWS) u[(size_t)c * DRAWS + b] = (i + 0.5) / strata;
+                    }
+                }
+                vector<double> masses;
+                #pragma omp for schedule(static)
+                for (int b = 0; b < DRAWS; ++b) {
+                    int n = remaining[b];
+                    for (int c = 0; c < count; ++c) {
+                        const size_t k = (size_t)c * DRAWS + b;
+                        table[k] = laws[c].quantile(n, u[k], masses);
+                        n -= table[k];
+                    }
+                    remaining[b] = n;
+                }
+            }
+            for (int c = 0; c < count; ++c) {
+                const int* row = table.data() + (size_t)c * DRAWS;
+                auto store = [&](auto& out) {
+                    const size_t i = out.size();
+                    out.resize(i + WIDTH);
+                    std::copy_n(row, DRAWS, out.data() + i);
+                    return (int)(i / WIDTH);
+                };
+                place[first + start + c] = *std::max_element(row, row + DRAWS) <= 255 ? store(rare) : ~store(frequent);
+            }
+        }
+    }
+    // Sums of every row of site values over every resampled alignment, [row][WIDTH].
+    void sum(const float* x, int rows, AlignedArray<float>& y) {
+        constexpr int DEPTH = 256;
+        y.size((size_t)rows * WIDTH + 1);
+        if (patterns == 0 || rows <= 0) {
+            std::fill_n(y.get(), (size_t)std::max(rows, 0) * WIDTH, 0.0f);
+            return;
+        }
+        const int lanes = zmm_cpu() ? 32 : 16, panels = WIDTH / lanes;
+        const auto run = CLADON_PICK(add_counts);
+        for (int first = 0; first < patterns; first += window) {
+            hold(first);
+            const int size = std::min(window, patterns - first);
+            #pragma omp parallel
+            {
+                vector<float> pack((size_t)DEPTH * lanes);
+                #pragma omp for schedule(static)
+                for (int p = 0; p < panels; ++p) {
+                    if (first == 0) for (int k = 0; k < rows; ++k) std::fill_n(y.get() + (size_t)k * WIDTH + p * lanes, lanes, 0.0f);
+                    for (int c0 = 0; c0 < size; c0 += DEPTH) {
+                        const int sites = std::min(DEPTH, size - c0);
+                        for (int c = 0; c < sites; ++c) {
+                            const int k = place[first + c0 + c];
+                            float* o = pack.data() + (size_t)c * lanes;
+                            if (k >= 0) { const uint8_t* t = rare.data() + (size_t)k * WIDTH + p * lanes; for (int j = 0; j < lanes; ++j) o[j] = (float)t[j]; }
+                            else std::copy_n(frequent.data() + (size_t)~k * WIDTH + p * lanes, lanes, o);
+                        }
+                        run(x + first + c0, patterns, pack.data(), sites, y.get() + p * lanes, WIDTH, rows);
+                    }
+                }
+            }
+        }
+    }
+};
+
+// Damped Newton steps to the best continuous lengths of a rearranged tree (zero 2% grid snapping, Fix 5).
 template<int D> struct Ascent {
     using Point = array<double, D>;
-    Point next{}, best{}, step{};
+    Point next{}, best{}, step{}, safe{};
     double value = -INFINITY, share = 1.0, promise = 0.0;
-    bool open = true;                        // could another step still raise the value by more than the tolerance?
-    // Takes value and derivatives at `next`; returns `open`.
+    bool open = true;
     void init(const Point& x, double min_t) { for (int i = 0; i < D; ++i) next[i] = best[i] = std::clamp(x[i], min_t, 10.0); }
-    bool update(Info<D>& v, double tol, double min_t) { return open = advance(v, tol, min_t); }
-
-  private:
-    bool advance(Info<D>& v, double tol, double min_t) {
+    bool update(Info<D>& v, double tol, double min_t) {
         if (std::isnan(v.ll) || (std::isinf(v.ll) && v.ll > 0.0)) throw std::runtime_error("Ascent: non-finite likelihood");
-        if (!(v.ll > -INFINITY)) {
-            if (!(value > -INFINITY)) return false;
-            share *= 0.5;
-            if (share * promise <= tol) return false;
-            for (int i = 0; i < D; ++i) next[i] = std::max(min_t, best[i] + share * step[i]);
-            return true;
-        }
         if (v.ll > value) {
             const double rise = v.ll - value;
             value = v.ll;
             best = next;
-            const auto [gain, x] = v.advance(next, min_t);
-            if (gain <= tol || rise <= tol) return false;
+            const auto [gain, x] = v.advance(next, min_t, safe);
+            if (gain <= tol || rise <= tol) return open = false;
             for (int i = 0; i < D; ++i) step[i] = x[i] - best[i];
-            next = x;
             share = 1.0;
             promise = gain;
-            return true;
+            return open = go(min_t);
         }
+        if (!(value > -INFINITY)) return open = false;
+        for (int i = 0; i < D; ++i) step[i] = share == 1.0 && best[i] + step[i] <= min_t && step[i] < 0.0 ? safe[i] - best[i] : 0.5 * step[i];
         share *= 0.5;
-        if (share * promise <= tol) return false;
-        for (int i = 0; i < D; ++i) next[i] = std::max(min_t, best[i] + share * step[i]);
-        return true;
+        return open = share * promise > tol && go(min_t);
+    }
+
+  private:
+    bool go(double min_t) {
+        bool other = false;
+        for (int i = 0; i < D; ++i) {
+            const double c = std::clamp(best[i] + step[i], min_t, 10.0);
+            next[i] = c;
+            other |= (float)c != (float)best[i];
+        }
+        return other;
     }
 };
 
-// Fills in the support of every branch of t, the tree the engine is set to (with current posterior rates). ll: its log likelihood;
-// places: pairs of a subtree and another edge it might hang from, in ascending subtree order.
-template<int S> void branch_supports(RatioEngine<S>& engine, Tree& t, double ll, const vector<array<int, 2>>& places) {
-    using Votes = std::bitset<Resampling::DRAWS>;
-    constexpr size_t GROUP = size_t(1) << 25;              // values held at a time; affects memory only
+// One panel of the support integral. Every subtree sees the same site
+// multiplicities, so ties and losses on overlapping paths stay coupled.
+template<int S> void support_panel(TreeEngine<S>& engine, const Tree& t, double ll,
+                                   const vector<array<int, 2>>& places, const vector<int>& inner,
+                                   Resampling& resampled, vector<size_t>& left, vector<size_t>& right) {
+    using Votes = std::bitset<DRAWS>;
+    using Pass = typename TreeEngine<S>::Pass;
+    constexpr size_t GROUP = size_t(1) << 22, WIDTH = Resampling::WIDTH;          // values held at a time; affects memory only
     const double tol = std::max(1e-4, resolution(ll));     // log likelihoods closer than this are equal
     const Graph& g = engine.g;
-    const int P = engine.data.p;
+    const size_t P = engine.data.p;
     const double min_t = min_branch_len(engine.data.m);
     auto len = [&](int d) { return std::max(min_t, t.edges[d / 2].length); };
     vector<Votes> lost(g.E);
-    Resampling draw(engine.data.weight);
-    const bool whole = draw.window == P;
-    if (whole) draw.load(0, P);
-    auto resampled = [&](const vector<float>& x) {         // rows of site values -> their sums over every resampled alignment
-        const int rows = (int)(x.size() / P);
-        vector<float> sum((size_t)rows * Resampling::DRAWS, 0.0f);
-        if (rows == 0) return sum;
-        if (!whole) draw.restart();
-        for (int c = 0; c < P; c += draw.window) {
-            const int width = std::min(draw.window, P - c);
-            if (!whole) draw.load(c, width);
-#ifdef CLADON_CUDA
-            std::visit([&](const auto& table) { engine.gpu.resampled(table, x, sum, P, Resampling::DRAWS, c, width); }, draw.counts);
-#else
-            if (c == 0) resample_gemm_full<Resampling::DRAWS, false>(x.data(), P, draw.fcounts.get(), sum.data(), rows, width);
-            else        resample_gemm_full<Resampling::DRAWS, true>(x.data() + c, P, draw.fcounts.get(), sum.data(), rows, width);
-#endif
-        }
-        return sum;
-    };
+    engine.release_scratch();
+    AlignedArray<float> x, sum;
 
     // Branches that would have no length: the likelihood falls as soon as they get one.
-    vector<int> inner;
-    vector<uint8_t> zero_len(g.E, 0);
-    for (int e = 0; e < g.E; ++e) if (g.src[2 * e] >= g.n && g.src[2 * e + 1] >= g.n) inner.push_back(e);
+    vector<uint8_t> bare(g.E, 0);
     for (size_t from = 0, size; from < inner.size(); from += size) {
-        size = std::min(inner.size() - from, std::max<size_t>(1, GROUP / (P + Resampling::DRAWS)));
+        size = std::min(inner.size() - from, std::max<size_t>(1, GROUP / (P + WIDTH)));
         const vector<int> edges(inner.begin() + from, inner.begin() + from + size);
-        vector<float> x(size * P);
-        engine.slopes_at_zero(edges, x.data());
+        x.size(size * P);
+        engine.slopes_at_zero(edges, x.get());
+#ifdef CLADON_CUDA
+        engine.gpu.run_resample_sum(resampled, x.get(), (int)size, DRAWS, sum);
+#else
+        resampled.sum(x.get(), (int)size, sum);
+#endif
         for (size_t k = 0; k < size; ++k) {
-            double orig_slope = 0.0;
-            const float* row = x.data() + k * P;
-            for (int c = 0; c < P; ++c) orig_slope += (double)engine.data.weight[c] * (double)row[c];
-            zero_len[edges[k]] = !(orig_slope > 0.0);
+            double slope = 0.0;
+            for (size_t c = 0; c < P; ++c) slope += (double)engine.data.weight[c] * (double)x.get()[k * P + c];
+            bare[edges[k]] = !(slope > 0.0);
+            for (int b = 0; b < DRAWS; ++b) lost[edges[k]][b] = !(sum.get()[k * WIDTH + b] > 0.0f);
         }
-        const auto sum = resampled(x);
-        for (size_t k = 0; k < size; ++k) for (int b = 0; b < Resampling::DRAWS; ++b) lost[edges[k]][b] = !(sum[k * Resampling::DRAWS + b] > 0.0f);
     }
 
     size_t next = 0;
-    while (next < places.size()) {                         // about as many places at a time as the tree has directed edges
+    while (next < places.size()) {                         // a few times as many places at a time as the tree has directed edges
+        size_t last = next;
+        while (last < places.size() && (last - next < 8 * (size_t)g.E || places[last][0] == places[last - 1][0])) ++last;
         engine.clear();
-        while (next < places.size() && engine.move.size() < 2 * (size_t)g.E) {
-            const int d = places[next][0];
-            const auto [a, b] = g.child[d ^ 1];
-            vector<Route> route;
-            for (; next < places.size() && places[next][0] == d; ++next) route.emplace_back(g, d, places[next][1]);
-            std::sort(route.begin(), route.end(), [](const Route& x, const Route& y) { return std::tie(x.side, x.through, x.z) < std::tie(y.side, y.through, y.z); });
-            for (const Route& q : route) engine.add_move(q, {len(d), 0.5 * len(q.z), 0.5 * len(q.z)}, len(a) + len(b));
-        }
+        engine.list((int)(last - next), [&, next](int k) { return places[next + k]; });
+        next = last;
 
         // The best lengths of every rearranged tree: the moved branch, the two halves of the target and the edge that closes the gap,
-        // which is fitted once for a subtree.
+        // which is fitted once for a subtree. New places enter as others are done, so that every pass over the alignment is worth it.
         const int n = (int)engine.move.size();
-        vector<Ascent<3>> move(n);
-        vector<Ascent<1>> gap((size_t)2 * g.E);
-        vector<uint8_t> gap_init((size_t)2 * g.E, 0);
-        typename RatioEngine<S>::Pass p;
-        p.move.reserve(n);
-        for (int k = 0; k < n; ++k) {
-            const auto& c = engine.move[k];
-            move[k].init({c.t[0], c.t[1], c.t[2]}, min_t);
-            if (!gap_init[c.d]) { gap[c.d].init({c.gap}, min_t); gap_init[c.d] = 1; }
-            p.move.push_back(k);
-        }
-        while (!p.move.empty()) {
-            p.gap.clear();
+        Array<Ascent<3>> move(n);
+        Array<Ascent<1>> gap((size_t)2 * g.E);
+        Pass fresh, p;
+        int entered = 0;
+        while (entered < n || !p.move.empty()) {
+            fresh.move.clear(); fresh.gap.clear(); p.gap.clear();
+            while (entered < n && (p.move.size() + fresh.move.size() < 2 * (size_t)g.E || engine.move[entered].d == engine.move[entered - 1].d)) {
+                const auto& c = engine.move[entered];
+                const double half = std::max(min_t, 0.5 * len(c.z));
+                move[entered].init({len(c.d), half, half}, min_t);
+                if (fresh.gap.empty() || fresh.gap.back() != c.d) { gap[c.d].init({len(c.a) + len(c.b)}, min_t); fresh.gap.push_back(c.d); }
+                fresh.move.push_back(entered++);
+            }
             for (int i : p.move) {
                 auto& c = engine.move[i];
                 for (int k = 0; k < 3; ++k) c.t[k] = (float)move[i].next[k];
                 c.gap = (float)gap[c.d].next[0];
                 if (gap[c.d].open && (p.gap.empty() || p.gap.back() != c.d)) p.gap.push_back(c.d);
             }
-            engine.run(p);
-            for (size_t k = 0; k < p.gap.size(); ++k) gap[p.gap[k]].update(p.g[k], tol, min_t);
+            engine.run(fresh, p);
             vector<int> more;
-            for (size_t k = 0; k < p.move.size(); ++k) if (move[p.move[k]].update(p.m[k], tol, min_t)) more.push_back(p.move[k]);
+            for (Pass* y : {&p, &fresh}) {
+                for (size_t k = 0; k < y->gap.size(); ++k) gap[y->gap[k]].update(y->g[k], tol, min_t);
+                for (size_t k = 0; k < y->move.size(); ++k) if (move[y->move[k]].update(y->m[k], tol, min_t)) more.push_back(y->move[k]);
+            }
             p.move.swap(more);
         }
         for (int i = 0; i < n; ++i) {
-            auto bad_val = [](double v) { return std::isnan(v) || (std::isinf(v) && v > 0.0); };
-            if (bad_val(move[i].value) || bad_val(gap[engine.move[i].d].value))
-                throw std::runtime_error("branch_supports: rival ascent did not produce finite likelihood");
-            for (int k = 0; k < 3; ++k) engine.move[i].t[k] = (float)move[i].best[k];
-            engine.move[i].gap = (float)gap[engine.move[i].d].best[0];
+            auto& c = engine.move[i];
+            for (int k = 0; k < 3; ++k) c.t[k] = (float)move[i].best[k];
+            c.gap = (float)gap[c.d].best[0];
         }
 
         // Every subtree picks its best place on every resampled alignment; the branches on the way there are lost.
         for (int from = 0, to; from < n; from = to) {
             vector<int> first;                             // of every subtree
-            for (to = from; to < n && (to == from || (size_t)(to - from) * (P + Resampling::DRAWS) < GROUP || engine.move[to].d == engine.move[to - 1].d); ++to)
+            for (to = from; to < n && (to == from || (size_t)(to - from) * (P + WIDTH) < GROUP || engine.move[to].d == engine.move[to - 1].d); ++to)
                 if (to == from || engine.move[to].d != engine.move[to - 1].d) first.push_back(to);
             const int subtrees = (int)first.size();
             first.push_back(to);
-            p = {};
-            for (int k = from; k < to; ++k) p.move.push_back(k);
-            vector<float> x((size_t)(to - from) * P);
-            engine.sites(p, x.data());
-            const auto sum = resampled(x);
+            Pass y;
+            for (int k = from; k < to; ++k) y.move.push_back(k);
+            x.size((size_t)(to - from) * P);
+            engine.sites(y, x.get());
+#ifdef CLADON_CUDA
+            engine.gpu.run_resample_sum(resampled, x.get(), to - from, DRAWS, sum);
+#else
+            resampled.sum(x.get(), to - from, sum);
+#endif
             #pragma omp parallel
             {
                 vector<Votes> own(g.E);
                 #pragma omp for schedule(dynamic, 16) nowait
                 for (int s = 0; s < subtrees; ++s) {
-                    array<float, Resampling::DRAWS> top{};         // staying at home scores 0
-                    auto at = [&](int k) { return sum.data() + (size_t)(k - from) * Resampling::DRAWS; };
-                    for (int k = first[s]; k < first[s + 1]; ++k) for (int b = 0; b < Resampling::DRAWS; ++b) top[b] = std::max(top[b], at(k)[b]);
+                    array<float, DRAWS> top{};             // staying at home scores 0
+                    auto at = [&](int k) { return sum.get() + (size_t)(k - from) * WIDTH; };
+                    for (int k = first[s]; k < first[s + 1]; ++k) for (int b = 0; b < DRAWS; ++b) top[b] = std::max(top[b], at(k)[b]);
                     for (int k = first[s]; k < first[s + 1]; ++k) {
                         Votes away;
-                        for (int b = 0; b < Resampling::DRAWS; ++b) away[b] = at(k)[b] >= top[b] - (float)tol;      // a tie is no support
+                        for (int b = 0; b < DRAWS; ++b) away[b] = at(k)[b] >= top[b] - (float)tol;      // a tie is no support
                         if (away.none()) continue;
                         const auto& c = engine.move[k];
                         for (int i = 1; i <= c.len; ++i) own[engine.steps[c.path + i][0] / 2] |= away;
@@ -428,9 +435,48 @@ template<int S> void branch_supports(RatioEngine<S>& engine, Tree& t, double ll,
             }
         }
     }
-    for (auto& e : t.edges) e.support = 1.0;
-    for (int e : inner) t.edges[e].support = zero_len[e] ? 0.0 : 1.0 - (double)lost[e].count() / Resampling::DRAWS;
+    const Votes lower = ~Votes{} >> (DRAWS / 2);
+    for (int e : inner) {
+        const size_t lo = bare[e] ? DRAWS / 2 : (lost[e] & lower).count();
+        const size_t hi = bare[e] ? DRAWS / 2 : (lost[e] & ~lower).count();
+        left[e] += lo;
+        right[e] += hi;
+    }
     engine.clear();
+}
+
+// Compare the two half-panel rules. Half their discrepancy estimates
+// the integration error at full resolution; refine the common rule until
+// the RMS over internal edges reaches the precision used to screen rivals.
+// This is a numerical convergence diagnostic, not a confidence interval.
+template<int S> void branch_supports(TreeEngine<S>& engine, Tree& t, double ll, const vector<array<int, 2>>& places) {
+    const Graph& g = engine.g;
+    vector<int> inner;
+    for (int e = 0; e < g.E; ++e) if (g.src[2 * e] >= g.n && g.src[2 * e + 1] >= g.n) inner.push_back(e);
+    for (auto& e : t.edges) e.support = 1.0;
+    if (inner.empty()) return;
+    Resampling resampled(engine.data.weight);
+    for (size_t panels = 1;; panels *= 2) {
+        require(panels <= std::numeric_limits<size_t>::max() / (2 * DRAWS), "branch support integration panels overflow");
+        vector<size_t> left(g.E), right(g.E);
+        for (size_t k = 0; k < panels; ++k) {
+            resampled.panel(k, panels);
+#ifdef CLADON_CUDA
+            engine.gpu.cached_resamp_ptr = nullptr;
+#endif
+            support_panel(engine, t, ll, places, inner, resampled, left, right);
+        }
+        double discrepancy = 0.0;
+        const double total = (double)panels * DRAWS;
+        for (int e : inner) {
+            const double delta = ((double)left[e] - (double)right[e]) / total;
+            discrepancy += delta * delta;
+        }
+        if (4.0 * DRAWS * discrepancy <= (double)inner.size()) {
+            for (int e : inner) t.edges[e].support = 1.0 - (double)(left[e] + right[e]) / total;
+            return;
+        }
+    }
 }
 
 } // namespace pathml

@@ -262,7 +262,7 @@ int main() {
 """
     whole = _run_cpp(cpp, "-D_GLIBCXX_ASSERTIONS")
     parts = _run_cpp(cpp, "-D_GLIBCXX_ASSERTIONS", edit={"cladon_branch_support.hpp": [
-        ("constexpr size_t GROUP = size_t(1) << 25;", "constexpr size_t GROUP = 5000;"), ("engine.move.size() < 2 * (size_t)g.E", "engine.move.size() < 7")]})
+        ("constexpr size_t GROUP = size_t(1) << 22,", "constexpr size_t GROUP = 5000,"), ("last - next < 8 * (size_t)g.E", "last - next < 7")]})
     assert whole == parts
     wrong, central = map(int, whole[-1].split()[1:])
     assert central >= 10 and wrong <= 4, whole[-1]

@@ -167,7 +167,7 @@ def test_likelihood_gradients_match_finite_differences_and_do_not_depend_on_thre
 #include <cstdio>
 #include <random>
 #include <vector>
-#include "cladon_ratio_engine.hpp"
+#include "cladon_tree_engine.hpp"
 using namespace cladon::pathml;
 template<int S> void check(int N, int M) {
     std::mt19937_64 rng(18300 + S);
@@ -192,7 +192,7 @@ template<int S> void check(int N, int M) {
     for (int i = 0; i < S; ++i) for (int j = 0; j < S; ++j) m.R[i * S + j] = i == j ? 0.0 : 1.0 + 0.3 * ((i + j) % 5);
     m.alpha = 0.7; m.rebuild();
     const Data<S> data(N, M, aln.data());
-    RatioEngine<S> engine(data);
+    TreeEngine<S> engine(data);
     Stats<S> z;
     const double ll = engine.eval(t, m, z, S == 4), exact = log_likelihood(data, t, m);
     const Coordinates<S> c(z, t, m, S == 4, 1e-7);

@@ -106,8 +106,16 @@ def build_reversible_spectral(R: np.ndarray, pi: np.ndarray) -> Tuple[np.ndarray
     )
 
 
+def _alignment_counts(aln: np.ndarray, states: int, weights: Optional[np.ndarray]) -> np.ndarray:
+    """State totals across rows, optionally weighted by exact integer column multiplicities."""
+    counts = np.zeros(states, dtype=np.float64)
+    for row in aln:
+        counts += np.bincount(row, weights=weights, minlength=states)[:states]
+    return counts
+
+
 def get_protein_model_candidates(
-    ctmc: Dict[str, np.ndarray], aln_u8: np.ndarray
+    ctmc: Dict[str, np.ndarray], aln_u8: np.ndarray, *, weights: Optional[np.ndarray] = None
 ) -> List[Tuple[str, int, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
     """
     Build the canonical BIC candidate set of reversible protein models:
@@ -115,8 +123,7 @@ def get_protein_model_candidates(
     Each tuple is (name, n_extra_params, pi, ev, U, Uinv).
     Empirical +F frequencies add 19 free parameters in BIC.
     """
-    valid = aln_u8[aln_u8 < 20]
-    counts = np.bincount(valid, minlength=20).astype(np.float64) + 0.5
+    counts = _alignment_counts(aln_u8, 20, weights) + 0.5
     pi_emp = counts / counts.sum()
 
     candidates = []
@@ -139,14 +146,15 @@ def build_reversible_dna_gtr(
     aln_u8: Optional[np.ndarray] = None,
     flat_u8: Optional[np.ndarray] = None,
     rates6: Optional[np.ndarray] = None,
+    *,
+    weights: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
     Build an exact unit-rate reversible 4x4 DNA/RNA GTR CTMC eigensystem (pi, ev, U, Uinv)
     directly from empirical base frequencies and (when aligned) empirical pair counts or explicit 6 GTR rates.
     """
     if aln_u8 is not None and aln_u8.size > 0:
-        valid = aln_u8[aln_u8 < 4]
-        counts = np.bincount(valid, minlength=4).astype(np.float64) + 1.0
+        counts = _alignment_counts(aln_u8, 4, weights) + 1.0
         pi = counts / counts.sum()
         if rates6 is not None:
             r = np.asarray(rates6, dtype=np.float64)
@@ -167,7 +175,8 @@ def build_reversible_dna_gtr(
                     if not np.any(mask):
                         continue
                     idx = su[mask].astype(np.int32) * 4 + sv[mask].astype(np.int32)
-                    c16 = np.bincount(idx, minlength=16).reshape(4, 4)
+                    w = None if weights is None else weights[mask]
+                    c16 = np.bincount(idx, weights=w, minlength=16).reshape(4, 4)
                     F += c16 + c16.T
             F /= max(F.sum(), 1.0)
             p_marg = np.maximum(F.sum(axis=1), 1e-8)

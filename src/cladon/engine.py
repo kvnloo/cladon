@@ -51,14 +51,12 @@ def _load_native():
 
     lib.cladon_score_forward_block_null.argtypes = [
         ctypes.c_int, c_i32_p, c_i32_p, c_i64_p, c_u8_p,
-        c_f32_p, c_f32_p, c_u16_p, c_f32_p, ctypes.c_int,
+        c_f32_p, c_f32_p, ctypes.c_int,
         c_f64_p, c_f64_p, c_f64_p, c_f64_p,
         c_f64_p, c_f64_p, c_f64_p, c_f64_p,
-        ctypes.c_int,
-        ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
         ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
-        ctypes.c_int,
-        c_f32_p, c_f32_p, c_f32_p,
+        ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
+        c_f32_p, c_f32_p, c_f64_p,
     ]
     lib.cladon_score_forward_block_null.restype = ctypes.c_int
 
@@ -113,6 +111,8 @@ def _load_native():
     lib.cladon_msa_copy_result.argtypes = [c_i32_p, c_f32_p]
     lib.cladon_msa_copy_result.restype = ctypes.c_int
 
+    lib.cladon_column_classes.argtypes = [ctypes.c_int, ctypes.c_int, c_u8_p, c_i32_p, c_i32_p]
+    lib.cladon_column_classes.restype = ctypes.c_int
 
     lib.cladon_infer_tree.argtypes = [
         ctypes.c_int, ctypes.c_int, ctypes.c_int,
@@ -423,15 +423,6 @@ def _betacf(a: float, b: float, x: float) -> float:
     return h
 
 
-def _reg_inc_beta(a: float, b: float, x: float) -> float:
-    if x <= 0.0: return 0.0
-    if x >= 1.0: return 1.0
-    bt = math.exp(math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b) + a * math.log(x) + b * math.log(1.0 - x))
-    if x < (a + 1.0) / (a + b + 2.0):
-        return bt * _betacf(a, b, x) / a
-    return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
-
-
 _HOMOLOGY_BLOCKS = 5
 _HOMOLOGY_MAX_PAIRS = 32
 
@@ -446,15 +437,6 @@ def _is_homology_testable(offsets: np.ndarray, aa_flat: np.ndarray, u: int, A_di
     if valid.size < _HOMOLOGY_BLOCKS:
         return False
     return bool(np.any(valid != valid[0]))
-
-
-def _student_t_sf(t_val: float, df: float) -> float:
-    if df <= 0.0:
-        return 1.0
-    if t_val <= 0.0:
-        return 1.0 - 0.5 * _reg_inc_beta(0.5 * df, 0.5, df / (df + t_val * t_val))
-    x = df / (df + t_val * t_val)
-    return 0.5 * _reg_inc_beta(0.5 * df, 0.5, x)
 
 
 def _build_multiscale_sketches(
@@ -651,43 +633,105 @@ def _should_canonicalize_rc(seqs: Sequence[str]) -> bool:
 
 
 
+_DNA_COMPLEMENT_U8 = np.array([3, 2, 1, 0, 4, 5], dtype=np.uint8)
+
+
+def _column_patterns(aln: np.ndarray, lib) -> Tuple[np.ndarray, np.ndarray]:
+    """Group identical columns via native prefix radix sort into distinct patterns and integer multiplicities."""
+    n, m = aln.shape
+    if max(n, m) > np.iinfo(np.int32).max:
+        raise ValueError("Alignment dimensions exceed the native 32-bit index range")
+    if not m:
+        return aln, np.empty(0, dtype=np.int32)
+    index, count = np.empty((2, m), dtype=np.int32)
+    p = lib.cladon_column_classes(n, m, _p_u8(aln), _p_i32(index), _p_i32(count))
+    if not 0 < p <= m or int(count[:p].sum(dtype=np.int64)) != m:
+        raise RuntimeError("Unable to index alignment columns")
+    table = aln if p == m else np.ascontiguousarray(aln[:, index[:p]])
+    return table, count[:p].copy()
+
+
+def _compare_weighted_bags(key_pairs, weights: np.ndarray) -> int:
+    """Compare two weighted multisets without expansion; positive means reverse sorts before forward."""
+    diff: Dict[bytes, int] = {}
+    for (a, b), w in zip(key_pairs, weights):
+        wi = int(w)
+        diff[a] = diff.get(a, 0) - wi
+        diff[b] = diff.get(b, 0) + wi
+    first = min((k for k, v in diff.items() if v), default=None)
+    return 0 if first is None else diff[first]
+
+
+def _reverse_precedes(table: np.ndarray, weights: np.ndarray, names: Optional[Sequence[str]], counts: List[Tuple[int, ...]]) -> bool:
+    """Exact row- and column-order invariant strand comparison using weighted column patterns."""
+    n, p = table.shape
+    totals = np.empty((p, 4), dtype=np.min_scalar_type(n).newbyteorder(">"))
+    for k in range(4):
+        totals[:, k] = np.count_nonzero(table == k, axis=0)
+    d = _compare_weighted_bags(((x.tobytes(), x[::-1].tobytes()) for x in totals), weights)
+    if d:
+        return d > 0
+    rows = [c[:4] for c in counts]
+    fwd, rev = sorted(rows), sorted(c[::-1] for c in rows)
+    if fwd != rev:
+        return rev < fwd
+    if names is not None and len(names) == n:
+        table = table[sorted(range(n), key=names.__getitem__)]
+    return _compare_weighted_bags(((c.tobytes(), _DNA_COMPLEMENT_U8[c].tobytes()) for c in table.T), weights) > 0
+
+
 def _should_canonicalize_rc_aligned(
     seqs: Sequence[str], names: Optional[Sequence[str]] = None, *, distinguish_ambiguous: bool = True
 ) -> bool:
-    """Simultaneously row-order AND column-order invariant strand canonicalizer for aligned DNA.
-    Compares sorted per-column (nA, nC, nG, nT) count multisets against their exact RC swap (nT, nG, nC, nA),
-    tie-breaking by sorted per-taxon composition multisets and finally by the exact sorted multiset of
-    taxon-labelled aligned columns (0 overhead unless both composition multisets tie)."""
+    """Exact row- and column-order invariant strand choice for aligned DNA."""
     if not seqs:
         return False
     aln = encode_aligned_matrix_uint8(list(seqs), "dna", distinguish_ambiguous=distinguish_ambiguous)
-    cA = np.sum(aln == 0, axis=0)
-    cC = np.sum(aln == 1, axis=0)
-    cG = np.sum(aln == 2, axis=0)
-    cT = np.sum(aln == 3, axis=0)
-    fwd_cols = sorted(zip(cA.tolist(), cC.tolist(), cG.tolist(), cT.tolist()))
-    rc_cols = sorted(zip(cT.tolist(), cG.tolist(), cC.tolist(), cA.tolist()))
-    if rc_cols != fwd_cols:
-        return rc_cols < fwd_cols
-    rA = np.sum(aln == 0, axis=1)
-    rC = np.sum(aln == 1, axis=1)
-    rG = np.sum(aln == 2, axis=1)
-    rT = np.sum(aln == 3, axis=1)
-    fwd_rows = sorted(zip(rA.tolist(), rC.tolist(), rG.tolist(), rT.tolist()))
-    rc_rows = sorted(zip(rT.tolist(), rG.tolist(), rC.tolist(), rA.tolist()))
-    if rc_rows != fwd_rows:
-        return rc_rows < fwd_rows
-    # Exact final tie-breaker: sorted multiset of taxon-ordered columns (A<->T, C<->G)
-    if names is not None and len(names) == len(seqs):
-        row_ord = sorted(range(len(seqs)), key=lambda i: names[i])
-        mat = aln[row_ord, :]
-    else:
-        mat = aln
-    rc_lut = np.array([3, 2, 1, 0, 4, 5], dtype=np.uint8)
-    rc_mat = rc_lut[np.minimum(mat, 5)]
-    fwd_exact = sorted(mat[:, j].tobytes() for j in range(mat.shape[1]))
-    rc_exact = sorted(rc_mat[:, j].tobytes() for j in range(rc_mat.shape[1]))
-    return rc_exact < fwd_exact
+    counts = [tuple(int(c) for c in np.bincount(row, minlength=4)) for row in aln]
+    return _reverse_precedes(aln, np.ones(aln.shape[1], dtype=np.int32), names, counts)
+
+
+def _canonical_taxon_order(
+    table: np.ndarray, weights: np.ndarray, names: Sequence[str], counts: List[Tuple[int, ...]]
+) -> List[int]:
+    """Row- and column-order invariant taxon ordering; computes anchor distances only for composition ties."""
+    ids = sorted(range(len(counts)), key=lambda i: (counts[i], names[i]))
+    tied = {k for a, b in zip(ids, ids[1:]) if counts[a] == counts[b] for k in (a, b)}
+    if not tied:
+        return ids
+    rows = sorted(tied)
+    anchors = ids[:64]
+    dist = np.zeros((len(rows), len(anchors)), dtype=np.int32)
+    width = max(1, (1 << 20) // len(anchors))
+    for start in range(0, table.shape[1], width):
+        part = table[:, start:start + width]
+        anc = part[anchors]
+        w_sl = weights[start:start + width]
+        for i, k in enumerate(rows):
+            dist[i] += (anc != part[k]) @ w_sl
+    dist.sort(axis=1)
+    sig = {k: hashlib.sha256(d.tobytes()).digest() for k, d in zip(rows, dist)}
+    return sorted(ids, key=lambda i: (counts[i], sig.get(i), names[i]))
+
+
+def _reorder_alignment_inplace(aln: np.ndarray, order: Sequence[int], rc: bool) -> None:
+    """Apply row permutation in cycles (one-row scratch) and optional in-place DNA reverse complement."""
+    seen = set()
+    for i, k in enumerate(order):
+        if i in seen or k == i:
+            continue
+        saved = aln[i].copy()
+        j = i
+        while order[j] != i:
+            aln[j] = aln[order[j]]
+            seen.add(j)
+            j = order[j]
+        aln[j] = saved
+        seen.add(j)
+    if rc:
+        lut = _DNA_COMPLEMENT_U8.tobytes().ljust(256, b"\x00")
+        for row in aln:
+            row[:] = np.frombuffer(row.tobytes().translate(lut)[::-1], dtype=np.uint8)
 
 
 class Cladon:
@@ -772,30 +816,23 @@ class Cladon:
         em_d1: float, em_e1: float, em_d2: float, em_e2: float,
     ) -> Tuple[bool, float, float, float, float]:
         """
-        Orientation-Preserving Forward Column-Block Permutation Homology Test (Zero Re-Encoding):
-          - Pairs consecutive sequences in canonical SHA-256 order (strictly uniform random disjoint pairs
-            at every N, eliminating k-NN spanner selection bias past N = 36).
-          - Reuses already-encoded forward residue features (preserving N->C chirality so unrelated natural
-            proteins and reversed proteins are treated symmetrically with zero extra encoder passes).
-          - Scores strictly on residue-level channels (sequence, 3Di, PSSM; omitting the contextual embedding
-            channel whose local window correlations break exchangeability across block boundaries), trims pLM
-            terminal residues, removes smooth 2D degree-3 Legendre positional trends on protein score matrices,
-            and evaluates gap-aware Pair-HMM logZ over forward B = 5 column-block permutations.
-          - For N_unique >= 8 (k >= 4 disjoint pairs): exact 1-sample paired Student-t test on
-            d_k = logZ(u_k, v_k) - mean_4_derangements logZ(u_k, pi(v_k)) (df = k - 1).
-          - For N_unique < 8 (k = 1..3 pairs or identical duplicates): exact sequential Phipson-Smyth
-            permutation test over all 119 non-identity B = 5 permutations (p_min = 1/120 < 0.01).
+        Unified Orientation-Preserving Product-Group S_6^K Homology Calibration (Zero Re-Encoding):
+          - Orders testable sequences by canonical RC-invariant SHA-256 digest (preventing lexicographic
+            N-terminal prefix pairing bias at large N) and pairs consecutive disjoint entries (capped at 32).
+          - Reuses already-encoded forward residue features (AA, 3Di, PSSM) with per-sequence 1D degree-3
+            Legendre log-probability detrending, off-diagonal Karlin-Altschul lambda calibration, and a
+            single unified banded Pair-HMM (H = 256) with zero-frameshift phase-matched domain-seam resets
+            across the 5 block boundaries of v (un-cut u).
+          - Evaluates ONE exact finite product-group G = S_6^K permutation test across all N >= 2 and all
+            sequence lengths (zero k=3->4 cliff, zero 4M discontinuity, zero moment-matching, exact struct_3di
+            and DNA reverse-complement invariance).
         """
         w0 = self._W_SEQ
         w1 = self._W_3DI if is_prot else 0.0
-        w2 = 0.0  # Omit contextual embedding channel in null test (breaks block-permutation exchangeability)
         w3 = self._W_PSSM if is_prot else 0.0
 
-        # Exclude sequences that cannot be tested under the B=5 block-permutation null (<5 valid residues
-        # or homopolymers, matching is_untestable in cladon_native.cpp) BEFORE disjoint pairing. Stop once
-        # enough sequences for _HOMOLOGY_MAX_PAIRS are collected so large homogeneous inputs stop after 64
-        # testable sequences instead of scanning all N. Returning (False, 0.0, 1.0, 0.0, 0.0) preserves the
-        # existing MSAResult contract used for empty/gap-only/homopolymer inputs.
+        # ds.unique_seqs is already canonically sorted by SHA-256 in canonicalize_sequences() (and strand-canonicalized
+        # for DNA/RNA), so scanning nonempty_unique in order is O(64), row-shuffle invariant, and prefix-unbiased.
         max_testable = 2 * _HOMOLOGY_MAX_PAIRS
         testable: List[int] = []
         for u in nonempty_unique:
@@ -808,64 +845,26 @@ class Cladon:
         if len(testable) == 1:
             if len(ds.unique_to_origs[testable[0]]) < 2:
                 return False, 0.0, 1.0, 0.0, 0.0
-            k_pairs = 0
-        else:
-            k_pairs = min(_HOMOLOGY_MAX_PAIRS, len(testable) // 2)
-
-        if k_pairs >= 4:
-            u_arr = np.ascontiguousarray([testable[2 * i] for i in range(k_pairs)], dtype=np.int32)
-            v_arr = np.ascontiguousarray([testable[2 * i + 1] for i in range(k_pairs)], dtype=np.int32)
-            r_sc = np.zeros(k_pairs, dtype=np.float32)
-            n_sc = np.zeros(k_pairs, dtype=np.float32)
-            self.lib.cladon_score_forward_block_null(
-                k_pairs, _p_i32(u_arr), _p_i32(v_arr), _p_i64(offsets), _p_u8(aa_flat),
-                _p_f32(q3), _p_f32(zp_f32), _p_u16(zp_f16), _p_f32(qp), A_dim,
-                _p_f64(pi_seq), _p_f64(ev_seq), _p_f64(U_seq), _p_f64(Uinv_seq),
-                _p_f64(pi_3di), _p_f64(ev_3di), _p_f64(U_3di), _p_f64(Uinv_3di),
-                D_emb, self._RHO_3DI, w0, w1, w2, w3,
-                em_d1, em_e1, em_d2, em_e2, 1,
-                _p_f32(r_sc), _p_f32(n_sc), None,
-            )
-            r64 = r_sc.astype(np.float64)
-            n64 = n_sc.astype(np.float64)
-            fin = np.isfinite(r64) & np.isfinite(n64)
-            if int(np.sum(fin)) < 2:
-                return False, 0.0, 1.0, 0.0, 0.0
-            diffs = r64[fin] - n64[fin]
-            n_fin = len(diffs)
-            mean_d = float(np.mean(diffs))
-            sd_d = float(np.std(diffs, ddof=1))
-            se = sd_d / math.sqrt(n_fin)
-            if not math.isfinite(se) or se < 1e-6:
-                t_val = 0.0 if (not math.isfinite(mean_d) or abs(mean_d) < 1e-4) else (100.0 if mean_d > 0.0 else -100.0)
-            else:
-                t_val = mean_d / se
-            p_val = float(_student_t_sf(t_val, float(n_fin - 1)))
-            if not math.isfinite(p_val):
-                p_val = 1.0
-            n_mu = float(np.mean(n64[fin]))
-            n_sd = float(np.std(n64[fin], ddof=1)) if n_fin >= 2 else 0.0
-            return (p_val < self._NULL_ALPHA), float(t_val), float(p_val), (n_mu if math.isfinite(n_mu) else 0.0), (n_sd if math.isfinite(n_sd) else 0.0)
-
-        if k_pairs >= 1:
-            u_list = [testable[2 * i] for i in range(k_pairs)]
-            v_list = [testable[2 * i + 1] for i in range(k_pairs)]
-        else:
             u_list = [testable[0]]
             v_list = [testable[0]]
+        else:
+            k_pairs = min(_HOMOLOGY_MAX_PAIRS, len(testable) // 2)
+            u_list = [testable[2 * i] for i in range(k_pairs)]
+            v_list = [testable[2 * i + 1] for i in range(k_pairs)]
 
         u_arr = np.ascontiguousarray(u_list, dtype=np.int32)
         v_arr = np.ascontiguousarray(v_list, dtype=np.int32)
         r_sc = np.zeros(len(u_list), dtype=np.float32)
-        stats4 = np.zeros(4, dtype=np.float32)
+        n_sc = np.zeros(len(u_list), dtype=np.float32)
+        stats4 = np.zeros(4, dtype=np.float64)
         self.lib.cladon_score_forward_block_null(
             len(u_list), _p_i32(u_arr), _p_i32(v_arr), _p_i64(offsets), _p_u8(aa_flat),
-            _p_f32(q3), _p_f32(zp_f32), _p_u16(zp_f16), _p_f32(qp), A_dim,
+            _p_f32(q3), _p_f32(qp), A_dim,
             _p_f64(pi_seq), _p_f64(ev_seq), _p_f64(U_seq), _p_f64(Uinv_seq),
             _p_f64(pi_3di), _p_f64(ev_3di), _p_f64(U_3di), _p_f64(Uinv_3di),
-            D_emb, self._RHO_3DI, w0, w1, w2, w3,
-            em_d1, em_e1, em_d2, em_e2, 0,
-            _p_f32(r_sc), None, _p_f32(stats4),
+            self._RHO_3DI, w0, w1, w3,
+            em_d1, em_e1, em_d2, em_e2,
+            _p_f32(r_sc), _p_f32(n_sc), _p_f64(stats4),
         )
         p_val = float(stats4[0]) if math.isfinite(float(stats4[0])) else 1.0
         z_val = float(stats4[1]) if math.isfinite(float(stats4[1])) else 0.0
@@ -1020,6 +1019,8 @@ class Cladon:
                                 break
                     if rep_map:
                         q3_ov, has_ov = encode_struct_3di_flat(ds.unique_names, ds.unique_seqs, offsets, rep_map)
+                        if q3 is None:
+                            q3 = np.full((int(offsets[-1]), 20), 0.05, dtype=np.float32)
                         for u in range(N):
                             if has_ov[u]:
                                 st, en = int(offsets[u]), int(offsets[u + 1])
@@ -1226,10 +1227,9 @@ class Cladon:
             nonempty_orig_count = sum(len(ds.unique_to_origs[u]) for u in nonempty_unique)
 
             if run_null_calibration and nonempty_orig_count >= 2:
-                em_d1 = float(stats6[0]) if stats6[0] > 0 else (0.030 if is_prot else 0.012)
-                em_e1 = float(stats6[1]) if stats6[1] > 0 else (0.68 if is_prot else 0.86)
-                em_d2 = float(stats6[2]) if stats6[2] > 0 else (0.006 if is_prot else 0.002)
-                em_e2 = float(stats6[3]) if stats6[3] > 0 else (0.94 if is_prot else 0.96)
+                # Use canonical evolutionary Pair-HMM gap parameters (independent of MSA-fitted EM!)
+                # so ungapped conserved families never collapse em_d1 -> 1e-4 across block seams.
+                em_d1, em_e1, em_d2, em_e2 = (0.04, 0.72, 0.004, 0.92) if is_prot else (0.025, 0.75, 0.003, 0.96)
                 homologous, hom_z, hom_p, null_mu, null_sigma = self._run_forward_homology_test(
                     ds, nonempty_unique, eu, ev, offsets, aa_flat,
                     q3, zp_f32, zp_f16, qp, is_prot, A_dim, D_emb,
@@ -1520,7 +1520,7 @@ class Cladon:
             records = list(aligned)
 
         names_raw = [r[0] for r in records]
-        seqs_raw  = [r[1].upper() for r in records]
+        seqs_raw  = [s if s.isupper() else s.upper() for _, s in records]
         if len(seqs_raw) > 0:
             lens_set = {len(s) for s in seqs_raw}
             if len(lens_set) != 1:
@@ -1548,43 +1548,30 @@ class Cladon:
 
         distinguish_ambig = bool(use_indel_model)
 
-        # Exact Z_2 canonical-strand symmetry for reversible DNA ML phylogeny:
-        if alphabet == "dna" and len(seqs_raw) >= 2 and _should_canonicalize_rc_aligned(
-            seqs_raw, names_raw, distinguish_ambiguous=distinguish_ambig
-        ):
-            seqs_raw = [_revcomp_dna(sq) for sq in seqs_raw]
-            if col_gamma is not None:
-                col_gamma = np.asarray(col_gamma, dtype=np.float64)[::-1].copy()
-
-        # Simultaneously row-order AND column-order invariant canonical taxon sorting:
-        n_tax = len(seqs_raw)
-        aln_tmp = encode_aligned_matrix_uint8(seqs_raw, alphabet, distinguish_ambiguous=distinguish_ambig)
-        n_codes = (22 if alphabet == "protein" else 6) if distinguish_ambig else (21 if alphabet == "protein" else 5)
-        comp_keys = [tuple(int(c) for c in np.bincount(aln_tmp[i], minlength=n_codes)) for i in range(n_tax)]
-        order_comp = sorted(range(n_tax), key=lambda i: (comp_keys[i], names_raw[i]))
-        n_anc = min(n_tax, 64)
-        anc_mat = aln_tmp[order_comp[:n_anc]]
-        dist_sigs = []
-        for i in range(n_tax):
-            d_row = np.sum(anc_mat != aln_tmp[i][None, :], axis=1, dtype=np.int32)
-            d_row.sort()
-            dist_sigs.append(hashlib.sha256(d_row.tobytes()).digest())
-        items = [(comp_keys[i], dist_sigs[i], names_raw[i], seqs_raw[i]) for i in range(n_tax)]
-        items.sort(key=lambda x: (x[0], x[1], x[2]))
-
-        N = len(items)
-        M = len(items[0][3]) if N > 0 else 0
-        canon_names = [x[2] for x in items]
-        canon_seqs  = [x[3] for x in items]
-
+        # Group identical columns once for position-independent statistics (strand, taxon order, CTMC),
+        # while passing the physical site matrix intact to native ML/indel/C20/CUDA engines.
+        aln_u8 = encode_aligned_matrix_uint8(seqs_raw, alphabet, distinguish_ambiguous=distinguish_ambig)
+        N, M = aln_u8.shape
         is_prot = (alphabet == "protein")
         S_dim = 20 if is_prot else 4
-        aln_u8 = encode_aligned_matrix_uint8(canon_seqs, alphabet, distinguish_ambiguous=distinguish_ambig)
+        n_codes = S_dim + 1 + int(distinguish_ambig)
+        table, weights = _column_patterns(aln_u8, self.lib)
+        counts = [tuple(int(c) for c in np.bincount(row, weights=weights, minlength=n_codes)) for row in table]
+        rc = (alphabet == "dna" and N >= 2 and _reverse_precedes(table, weights, names_raw, counts))
+        if rc:
+            table = _DNA_COMPLEMENT_U8[table]
+            counts = [c[:4][::-1] + c[4:] for c in counts]
+            if col_gamma is not None:
+                col_gamma = np.asarray(col_gamma, dtype=np.float64)[::-1].copy()
+        order = _canonical_taxon_order(table, weights, names_raw, counts)
+        canon_names = [names_raw[i] for i in order]
+        table = table[order]
+        _reorder_alignment_inplace(aln_u8, order, rc)
 
         # BIC Protein Matrix Candidates (LG, LG+F, WAG, WAG+F, JTT, JTT+F, Q.pfam, Q.pfam+F) vs DNA GTR
         cand_names: List[str] = []
         if is_prot:
-            cands = get_protein_model_candidates(self.ctmc, aln_u8)
+            cands = get_protein_model_candidates(self.ctmc, table, weights=weights)
             cand_names = [c[0] for c in cands]
             cand_extra = np.ascontiguousarray([c[1] for c in cands], dtype=np.int32)
             cand_pi    = np.ascontiguousarray(np.vstack([c[2] for c in cands]), dtype=np.float64)
@@ -1597,7 +1584,7 @@ class Cladon:
             c20_U  = np.ascontiguousarray(self.ctmc["c20_U"], dtype=np.float64)
             c20_Uinv = np.ascontiguousarray(self.ctmc["c20_Uinv"], dtype=np.float64)
         else:
-            pi_d, ev_d, U_d, Uinv_d = build_reversible_dna_gtr(aln_u8)
+            pi_d, ev_d, U_d, Uinv_d = build_reversible_dna_gtr(table, weights=weights)
             cand_names = ["GTR"]
             cand_extra = np.ascontiguousarray([0], dtype=np.int32)
             cand_pi    = np.ascontiguousarray(pi_d[None, :], dtype=np.float64)
@@ -1607,9 +1594,11 @@ class Cladon:
             pi_init, ev_init, U_init, Uinv_init = pi_d, ev_d, U_d, Uinv_d
             c20_pi = c20_ev = c20_U = c20_Uinv = None
 
+        del table, weights
         col_struct_cls = None
         if is_prot and use_c20_model and N > 0 and M > 0:
-            ug_seqs = [x[3].replace("-", "").replace(".", "") for x in items]
+            canon_seqs = [seqs_raw[i] for i in order]
+            ug_seqs = [s.replace("-", "").replace(".", "") for s in canon_seqs]
             off, flat = encode_flat_uint8(ug_seqs, "protein")
             q3, _, _, _, _, mmp = self._encode_proteins(off, flat)
             if mmp and os.path.exists(mmp):
@@ -1651,7 +1640,15 @@ class Cladon:
         )
         lib = self.lib
         if N >= 3 and not use_indel_model and not use_c20_model and (self.device == "cuda" or (self.device == "auto" and N * M >= 16384)):
-            lib = _load_cuda_tree() or lib
+            cuda_lib = _load_cuda_tree()
+            if cuda_lib is not None:
+                lib = cuda_lib
+            elif self.device == "cuda":
+                warnings.warn(
+                    "CUDA tree library is not built; falling back to CPU. Run `cladon build-native --cuda-tree` on Linux with nvcc to enable GPU tree inference.",
+                    UserWarning,
+                    stacklevel=2,
+                )
         rc = lib.cladon_infer_tree(*tree_args)
         if rc == 2 and lib is not self.lib:
             # Unsupported hardware or an allocation failure. Recompute from

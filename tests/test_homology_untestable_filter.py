@@ -56,60 +56,42 @@ def test_native_cladon_score_forward_block_null_filters_untestable_directly():
     u_arr = np.ascontiguousarray([p[0] for p in pairs], dtype=np.int32)
     v_arr = np.ascontiguousarray([p[1] for p in pairs], dtype=np.int32)
 
-    # Mode 1: per-pair real vs mean-of-4-derangements
+    # Unified single-operator batch (mixed untestable + testable): per-pair real/null + stats4
     r_sc = np.full(K, -999.0, dtype=np.float32)
     n_sc = np.full(K, -999.0, dtype=np.float32)
+    stats_m = np.zeros(4, dtype=np.float64)
     rc = cl.lib.cladon_score_forward_block_null(
         K, _p_i32(u_arr), _p_i32(v_arr), _p_i64(offsets), _p_u8(aa_flat),
-        None, None, None, None, 4,
+        None, None, 4,
         _p_f64(pi_seq), _p_f64(ev_seq), _p_f64(U_seq), _p_f64(Uinv_seq),
         _p_f64(ctmc["pi_3di"]), _p_f64(ctmc["ev_3di"]), _p_f64(ctmc["U_3di"]), _p_f64(ctmc["Uinv_3di"]),
-        0, cl._RHO_3DI, 1.0, 0.0, 0.0, 0.0,
-        0.05, 0.6, 0.01, 0.9, 1,
-        _p_f32(r_sc), _p_f32(n_sc), None,
+        cl._RHO_3DI, 1.0, 0.0, 0.0,
+        0.05, 0.6, 0.01, 0.9,
+        _p_f32(r_sc), _p_f32(n_sc), _p_f64(stats_m),
     )
     assert rc == 0
     for idx, (_, _, expect_untestable) in enumerate(pairs):
         if expect_untestable:
-            assert r_sc[idx] == 0.0 and n_sc[idx] == 0.0, f"mode=1 pair={idx} expected 0.0, got {r_sc[idx]}, {n_sc[idx]}"
+            assert r_sc[idx] == 0.0 and n_sc[idx] == 0.0, f"pair={idx} expected 0.0, got {r_sc[idx]}, {n_sc[idx]}"
         else:
-            assert r_sc[idx] != 0.0, f"mode=1 pair={idx} expected non-zero real score"
+            assert r_sc[idx] != 0.0, f"pair={idx} expected non-zero real score"
 
-    # Mode 0 (all-untestable batch): must return stats4 = [1.0, 0.0, 0.0, 0.0]
+    # All-untestable batch: must return stats4 = [1.0, 0.0, 0.0, 0.0]
     u_unt = np.ascontiguousarray([0, 1, 2, 3, 4], dtype=np.int32)
     v_unt = np.ascontiguousarray([9, 9, 9, 9, 9], dtype=np.int32)
     r_u = np.zeros(len(u_unt), dtype=np.float32)
-    stats4 = np.full(4, -999.0, dtype=np.float32)
+    stats4 = np.full(4, -999.0, dtype=np.float64)
     rc0 = cl.lib.cladon_score_forward_block_null(
         len(u_unt), _p_i32(u_unt), _p_i32(v_unt), _p_i64(offsets), _p_u8(aa_flat),
-        None, None, None, None, 4,
+        None, None, 4,
         _p_f64(pi_seq), _p_f64(ev_seq), _p_f64(U_seq), _p_f64(Uinv_seq),
         _p_f64(ctmc["pi_3di"]), _p_f64(ctmc["ev_3di"]), _p_f64(ctmc["U_3di"]), _p_f64(ctmc["Uinv_3di"]),
-        0, cl._RHO_3DI, 1.0, 0.0, 0.0, 0.0,
-        0.05, 0.6, 0.01, 0.9, 0,
-        _p_f32(r_u), None, _p_f32(stats4),
+        cl._RHO_3DI, 1.0, 0.0, 0.0,
+        0.05, 0.6, 0.01, 0.9,
+        _p_f32(r_u), None, _p_f64(stats4),
     )
     assert rc0 == 0
     assert stats4.tolist() == [1.0, 0.0, 0.0, 0.0]
-
-    # Mode 0 (mixed untestable + testable batch)
-    r_m = np.full(K, -999.0, dtype=np.float32)
-    stats_m = np.zeros(4, dtype=np.float32)
-    rcm = cl.lib.cladon_score_forward_block_null(
-        K, _p_i32(u_arr), _p_i32(v_arr), _p_i64(offsets), _p_u8(aa_flat),
-        None, None, None, None, 4,
-        _p_f64(pi_seq), _p_f64(ev_seq), _p_f64(U_seq), _p_f64(Uinv_seq),
-        _p_f64(ctmc["pi_3di"]), _p_f64(ctmc["ev_3di"]), _p_f64(ctmc["U_3di"]), _p_f64(ctmc["Uinv_3di"]),
-        0, cl._RHO_3DI, 1.0, 0.0, 0.0, 0.0,
-        0.05, 0.6, 0.01, 0.9, 0,
-        _p_f32(r_m), None, _p_f32(stats_m),
-    )
-    assert rcm == 0
-    for idx, (_, _, expect_untestable) in enumerate(pairs):
-        if expect_untestable:
-            assert r_m[idx] == 0.0, f"mode=0 pair={idx} expected 0.0, got {r_m[idx]}"
-        else:
-            assert r_m[idx] != 0.0, f"mode=0 pair={idx} expected non-zero real score"
 
 
 @pytest.mark.parametrize(
@@ -150,11 +132,11 @@ def test_python_and_cpp_testable_predicate_parity(seq, expected_testable):
     n_sc = np.full(1, -999.0, dtype=np.float32)
     rc = cl.lib.cladon_score_forward_block_null(
         1, _p_i32(u_arr), _p_i32(v_arr), _p_i64(offsets), _p_u8(aa_flat),
-        None, None, None, None, 4,
+        None, None, 4,
         _p_f64(pi_seq), _p_f64(ev_seq), _p_f64(U_seq), _p_f64(Uinv_seq),
         _p_f64(ctmc["pi_3di"]), _p_f64(ctmc["ev_3di"]), _p_f64(ctmc["U_3di"]), _p_f64(ctmc["Uinv_3di"]),
-        0, cl._RHO_3DI, 1.0, 0.0, 0.0, 0.0,
-        0.05, 0.6, 0.01, 0.9, 1,
+        cl._RHO_3DI, 1.0, 0.0, 0.0,
+        0.05, 0.6, 0.01, 0.9,
         _p_f32(r_sc), _p_f32(n_sc), None,
     )
     assert rc == 0

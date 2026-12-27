@@ -30,12 +30,12 @@ struct CTMCEigen {
         const double* __restrict__ U_p = U.data();
         const double* __restrict__ Ui_p = Uinv.data();
         double ex[SC];
-        for (int k = 0; k < SC; ++k) ex[k] = std::exp(t * evals[k]);
+        for (int k = 0; k < SC; ++k) ex[k] = std::expm1(t * evals[k]);
         for (int i = 0; i < SC; ++i) {
             const double* __restrict__ ui = U_p + i * SC;
             double* __restrict__ pi_row = P + i * SC;
             #pragma omp simd
-            for (int j = 0; j < SC; ++j) pi_row[j] = 0.0;
+            for (int j = 0; j < SC; ++j) pi_row[j] = (i == j) ? 1.0 : 0.0;
             for (int k = 0; k < SC; ++k) {
                 const double c = ui[k] * ex[k];
                 const double* __restrict__ uik = Ui_p + k * SC;

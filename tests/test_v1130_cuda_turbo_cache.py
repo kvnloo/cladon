@@ -5,55 +5,27 @@ import numpy as np
 import cladon
 
 
-def test_resample_gemm_edge_rows_and_widths_bit_exact_cpp():
-    """Register-blocked 8x16 AVX2 resample_gemm_full must match scalar reference bit-for-bit across odd row counts (1..17) and widths (1..19)."""
+def test_resampling_dynamic_width_exact_cpp():
+    """Resampling::hold() dynamically classifies uint8 vs uint32 patterns without clamping and accumulates exact sums."""
     nat = os.path.join(os.path.dirname(os.path.abspath(cladon.__file__)), "_native")
     cpp = r"""
 #include <cassert>
-#include <cstring>
-#include <random>
+#include <cmath>
 #include <vector>
 #include "cladon_pathml.hpp"
-#include "cladon_ratio_engine.hpp"
+#include "cladon_tree_engine.hpp"
 #include "cladon_branch_support.hpp"
 using namespace cladon::pathml;
 
-template<int NCOLS>
-static void run_case(std::mt19937& rng) {
-    std::uniform_real_distribution<float> ud(-1.5f, 1.5f);
-    std::uniform_int_distribution<int> id(0, 5);
-    for (int rows : {1, 2, 7, 8, 9, 15, 16, 17}) {
-        for (int width : {1, 2, 5, 13, 19}) {
-            const int ldX = width + 3;
-            std::vector<float> X((size_t)rows * ldX, 0.0f);
-            for (int r = 0; r < rows; ++r)
-                for (int c = 0; c < width; ++c) X[(size_t)r * ldX + c] = ud(rng);
-            std::vector<float> T((size_t)width * NCOLS);
-            for (auto& v : T) v = (float)id(rng);
-            std::vector<float> Y_ref((size_t)rows * NCOLS, 0.0f);
-            for (int r = 0; r < rows; ++r)
-                for (int c = 0; c < width; ++c)
-                    for (int b = 0; b < NCOLS; ++b)
-                        Y_ref[(size_t)r * NCOLS + b] += T[(size_t)c * NCOLS + b] * X[(size_t)r * ldX + c];
-            std::vector<float> Y_got((size_t)rows * NCOLS, -99.0f);
-            resample_gemm_full<NCOLS, false>(X.data(), ldX, T.data(), Y_got.data(), rows, width);
-            assert(std::memcmp(Y_ref.data(), Y_got.data(), Y_ref.size() * sizeof(float)) == 0);
-            std::vector<float> Y_acc = Y_ref;
-            std::vector<float> Y_acc_ref = Y_ref;
-            for (int r = 0; r < rows; ++r)
-                for (int c = 0; c < width; ++c)
-                    for (int b = 0; b < NCOLS; ++b)
-                        Y_acc_ref[(size_t)r * NCOLS + b] += T[(size_t)c * NCOLS + b] * X[(size_t)r * ldX + c];
-            resample_gemm_full<NCOLS, true>(X.data(), ldX, T.data(), Y_acc.data(), rows, width);
-            assert(std::memcmp(Y_acc_ref.data(), Y_acc.data(), Y_acc_ref.size() * sizeof(float)) == 0);
-        }
-    }
-}
-
 int main() {
-    std::mt19937 rng(2026);
-    run_case<16>(rng);
-    run_case<24>(rng);
+    std::vector<int> w = {1, 5, 250, 500, 1200};
+    Resampling r(w);
+    r.hold(0);
+    assert(!r.rare.empty() && !r.frequent.empty());
+    std::vector<float> row(w.size(), 1.0f);
+    AlignedArray<float> total(Resampling::WIDTH);
+    r.sum(row.data(), 1, total);
+    for (int d = 0; d < DRAWS; ++d) assert(std::isfinite(total.get()[d]) && total.get()[d] > 0.0f);
     return 0;
 }
 """
@@ -130,15 +102,15 @@ def test_resampling_odr_abi_layout_matches_cpu_and_cuda_cpp():
 #include <cstddef>
 #include <cstdio>
 #include "cladon_pathml.hpp"
-#include "cladon_ratio_engine.hpp"
+#include "cladon_tree_engine.hpp"
 #include "cladon_branch_support.hpp"
 int main() {
     using R = cladon::pathml::Resampling;
     std::vector<int> dummy_w{1, 2};
     R r(dummy_w);
     const size_t off_p = (size_t)((const char*)&r.patterns - (const char*)&r);
-    const size_t off_c = (size_t)((const char*)&r.counts - (const char*)&r);
-    std::printf("%zu %zu %zu\n", sizeof(R), off_p, off_c);
+    const size_t off_w = (size_t)((const char*)&r.window - (const char*)&r);
+    std::printf("%zu %zu %zu\n", sizeof(R), off_p, off_w);
     return 0;
 }
 """

@@ -2044,51 +2044,6 @@ static SparsePost run_biaffine_pair_hmm_flat(const BandedScores& S, const PairHM
     return run_biaffine_pair_hmm_flat_scalar(S, prm, prune_eta, em_out);
 }
 
-static float forward_logz_block_perm(
-    const BandedScores& S,
-    const int* b_start, const int* b_len, int B,
-    const PairHMMParams& prm
-) {
-    const int L1 = S.L1, L2 = S.L2;
-    if (L1 <= 0 || L2 <= 0) return 0.0f;
-    static constexpr float NEG_INF = -1e30f;
-    const float d1 = std::clamp(prm.delta1, 1e-5f, 0.24f);
-    const float d2 = std::clamp(prm.delta2, 1e-6f, 0.12f);
-    const float e1 = std::clamp(prm.eps1,   0.02f, 0.985f);
-    const float e2 = std::clamp(prm.eps2,   0.50f, 0.995f);
-    const float ld1 = std::log(d1), ld2 = std::log(d2);
-    const float log_e1 = std::log(e1), log_1me1 = std::log(1.0f - e1);
-    const float log_e2 = std::log(e2), log_1me2 = std::log(1.0f - e2);
-    const float log_mm = std::log(std::max(0.05f, 1.0f - 2.0f * (d1 + d2)));
-    const int W = L2 + 1;
-    std::vector<float> pM(W, NEG_INF), pI1(W, NEG_INF), pD1(W, NEG_INF), pI2(W, NEG_INF), pD2(W, NEG_INF);
-    std::vector<float> cM(W, NEG_INF), cI1(W, NEG_INF), cD1(W, NEG_INF), cI2(W, NEG_INF), cD2(W, NEG_INF);
-    pM[0] = 0.0f;
-    for (int j = 1; j <= L2; ++j) { pD1[j] = ld1 + log_e1 * (j - 1); pD2[j] = ld2 + log_e2 * (j - 1); }
-    for (int i = 1; i <= L1; ++i) {
-        cM[0] = NEG_INF; cD1[0] = NEG_INF; cD2[0] = NEG_INF;
-        cI1[0] = ld1 + log_e1 * (i - 1); cI2[0] = ld2 + log_e2 * (i - 1);
-        const float* srow = S.row_ptr(i - 1);
-        int j = 1;
-        for (int b = 0; b < B; ++b) {
-            const float* sb = srow + b_start[b];
-            const int bl = b_len[b];
-            for (int off = 0; off < bl; ++off, ++j) {
-                const float m_prev = logaddexp5(pM[j - 1] + log_mm, pI1[j - 1] + log_1me1, pD1[j - 1] + log_1me1, pI2[j - 1] + log_1me2, pD2[j - 1] + log_1me2);
-                cM[j]  = sb[off] + m_prev;
-                cI1[j] = fast_logaddexp(pM[j] + ld1, pI1[j] + log_e1);
-                cI2[j] = fast_logaddexp(pM[j] + ld2, pI2[j] + log_e2);
-                cD1[j] = fast_logaddexp(cM[j - 1] + ld1, cD1[j - 1] + log_e1);
-                cD2[j] = fast_logaddexp(cM[j - 1] + ld2, cD2[j - 1] + log_e2);
-            }
-        }
-        std::swap(pM, cM); std::swap(pI1, cI1); std::swap(pD1, cD1); std::swap(pI2, cI2); std::swap(pD2, cD2);
-    }
-    return logaddexp5(pM[L2], pI1[L2], pD1[L2], pI2[L2], pD2[L2]);
-}
-
-
-
 // High-level adaptive-band Pair-HMM driver:
 //   - For standard pairs (L1*L2 <= 4,000,000): exact unbanded checkpointed Forward-Backward!
 //   - For long pairs (L1*L2 > 4,000,000, e.g. 5k+ aa proteins or 30 kb viral genomes):

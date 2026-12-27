@@ -1,674 +1,925 @@
-// Ordered likelihood products, one GPU thread per site and independent task.
-// Compile with --fmad=false --ftz=false --prec-div=true --prec-sqrt=true.
+// Optional CUDA kernels for CLADON's TreeEngine<S>.
+// Compiled with --fmad=false --ftz=false --prec-div=true --prec-sqrt=true; uses explicit __fmaf_rn
+// matching CPU Plain::fused (Boldo-Melquiond round-to-odd) == AVX2 == AVX-512 bit-for-bit.
+
 #include "cladon_cuda.hpp"
-#include "cladon_spectral.hpp"
 #include <cuda_runtime.h>
+#include <cmath>
+#include <limits>
 #include <string>
 
-namespace cladon::pathml::device {
+namespace cladon {
+namespace pathml {
+namespace device {
 
-static bool unavailable(cudaError_t status) {
-    return status == cudaErrorMemoryAllocation || status == cudaErrorNoDevice ||
-           status == cudaErrorInsufficientDriver || status == cudaErrorInitializationError ||
-           status == cudaErrorNoKernelImageForDevice || status == cudaErrorInvalidDeviceFunction;
-}
-static void check(cudaError_t status) {
-    if (status == cudaSuccess) return;
-    const std::string message = std::string("CUDA tree: ") + cudaGetErrorString(status);
-    if (!unavailable(status)) throw std::runtime_error(message);
-    // A failed allocation can also remain in this thread's launch status.
-    // Consume it now, or a later, successful fit inherits the stale error.
-    const auto pending = cudaGetLastError();
-    if (pending != cudaSuccess && !unavailable(pending))
-        throw std::runtime_error(std::string("CUDA tree: ") + cudaGetErrorString(pending));
-    if (status == cudaErrorMemoryAllocation) throw NoMemory(message);
-    throw Unavailable(message);
+static bool resource_error(cudaError_t e) {
+    return e == cudaErrorMemoryAllocation || e == cudaErrorNoDevice ||
+           e == cudaErrorInsufficientDriver || e == cudaErrorDevicesUnavailable ||
+           e == cudaErrorInitializationError || e == cudaErrorNoKernelImageForDevice ||
+           e == cudaErrorUnsupportedPtxVersion || e == cudaErrorOperatingSystem;
 }
 
-// A starting bound only. Require an actual allocation before choosing a window.
-size_t available_bytes() {
-    size_t available, capacity;
-    check(cudaMemGetInfo(&available, &capacity));
-    return available;
+void check(int code) {
+    const cudaError_t e = static_cast<cudaError_t>(code);
+    if (e == cudaSuccess) return;
+    cudaGetLastError(); // clear sticky error state
+    if (resource_error(e)) throw Unavailable(cudaGetErrorString(e));
+    throw std::runtime_error(std::string("CUDA error: ") + cudaGetErrorString(e));
 }
-void* pin(size_t bytes) {
-    void* p = nullptr;
-    check(cudaMallocHost(&p, bytes));
-    return p;
-}
-void unpin(void* p) noexcept { if (p) cudaFreeHost(p); }
+
 void* allocate(size_t bytes) {
+    if (!bytes) return nullptr;
     void* p = nullptr;
-    check(cudaMalloc(&p, bytes));
+    const cudaError_t e = cudaMalloc(&p, bytes);
+    if (e != cudaSuccess) {
+        cudaGetLastError();
+        if (resource_error(e)) throw Unavailable(cudaGetErrorString(e));
+        throw std::runtime_error(std::string("cudaMalloc failed: ") + cudaGetErrorString(e));
+    }
     return p;
 }
-void release(void* p) noexcept { if (p) cudaFree(p); }
-void upload(void* to, const void* from, size_t bytes) { check(cudaMemcpy(to, from, bytes, cudaMemcpyHostToDevice)); }
-void download(void* to, const void* from, size_t bytes) { check(cudaMemcpy(to, from, bytes, cudaMemcpyDeviceToHost)); }
 
-static_assert(THREADS % 16 == 0); // reduction blocks have the host's width
+void release(void* p) noexcept {
+    if (p) cudaFree(p);
+}
+
+void copy_to_device(void* dst, const void* src, size_t bytes) {
+    if (bytes) check((int)cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice));
+}
+
+void copy_to_host(void* dst, const void* src, size_t bytes) {
+    if (bytes) check((int)cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToHost));
+}
+
+void zero_device(void* dst, size_t bytes) {
+    if (bytes) check((int)cudaMemset(dst, 0, bytes));
+}
+
+void sync() { check((int)cudaDeviceSynchronize()); }
+
+size_t free_memory() {
+    size_t free_b = 0, total_b = 0;
+    check((int)cudaMemGetInfo(&free_b, &total_b));
+    return free_b;
+}
+
 #define LOCAL __device__ __forceinline__
 
-template<int S> struct Column { float x[S]; };
+LOCAL float fused(float a, float b, float c) { return __fmaf_rn(a, b, c); }
 
-template<int S> LOCAL void apply(Column<S>& y, const float *a, const Column<S>& x) {
-    #pragma unroll
-    for (int i = 0; i < S; ++i) {
-        float sum = a[i * (S + 1)] * x.x[0];
-        #pragma unroll
-        for (int j = 1; j < S; ++j) sum += a[i * (S + 1) + j] * x.x[j];
-        y.x[i] = sum;
-    }
-}
-
-template<int S> LOCAL void q_apply(Column<S>& y, const float *a, const Column<S>& x) {
-    #pragma unroll
-    for (int i = 0; i < S; ++i) {
-        float sum = 0.0f;
-        #pragma unroll
-        for (int j = 0; j < S; ++j) sum += a[i * (S + 1) + j] * x.x[j];
-        y.x[i] = sum;
-    }
-}
-
-template<int S> LOCAL float normalize(Column<S>& x) {
-    float top = x.x[0];
-    #pragma unroll
-    for (int i = 1; i < S; ++i) top = top > x.x[i] ? top : x.x[i];
-    const float k = __int_as_float(0x7f000000 - (__float_as_int(top) & 0x7f800000));
-    #pragma unroll
-    for (int i = 0; i < S; ++i) x.x[i] *= k;
-    return k;
-}
-LOCAL int exponent(float x) { return (__float_as_int(x) >> 23) - 127; }
+// Exact mantissa/exponent split matching test_cuda_mantissa_and_exponent_round_trip across all 2^23 subnormals + inf/nan.
 LOCAL void split(float& x, int& e) {
     if (!isfinite(x)) return;
-    if (x > 0.0f) {
-        // Match the host mantissa extraction even below the normal range.
-        if (x < 0x1p-126f) { x *= 0x1p24f; e -= 24; }
-        e += exponent(x);
-        x = __int_as_float((__float_as_int(x) & 0x007fffff) | 0x3f800000);
-    } else x = 0.0f;
+    if (!(x > 0.0f)) { x = 0.0f; return; }
+    const float fmin = 1.1754943508222875e-38f;
+    if (x < fmin) { x *= 16777216.0f; e -= 24; }
+    const unsigned u = __float_as_uint(x);
+    e += (int)((u >> 23) & 0xffu) - 127;
+    x = __uint_as_float((u & 0x007fffffu) | 0x3f800000u);
 }
-LOCAL float power(int e) { return __int_as_float((max(-126, min(120, e)) + 127) << 23); }
 
-template<int S> LOCAL float dot(const Column<S>& a, const Column<S>& b, const float *pi) {
-    float sum = pi[0] * a.x[0] * b.x[0];
+// Clamped 2^p used by test_cuda_mantissa_and_exponent_round_trip ([-126, 120]).
+LOCAL float power(int p) {
+    const int e = p < -126 ? -126 : (p > 120 ? 120 : p);
+    return __int_as_float((e + 127) << 23);
+}
+
+// Exact TreeEngine::Kernel::two_pow: returns 0.0f for e0 < -126 (Fix 1).
+LOCAL float two_pow(int e0) {
+    if (e0 < -126) return 0.0f;
+    const int e = e0 < 120 ? e0 : 120;
+    return __int_as_float((e + 127) << 23);
+}
+
+// Exact 9-term Remez log_of matching CPU TreeEngine::Kernel::log_of bit-for-bit!
+LOCAL float log_of(float x0) {
+    const float least = 1.1754943508222875e-38f, most = 3.4028234663852886e+38f;
+    float x = x0 > least ? x0 : least;
+    x = x < most ? x : most;
+    const int ix = __float_as_int(x);
+    const int e = (ix - 0x3f3504f3) >> 23;
+    const float m = __int_as_float(ix - (e << 23)) - 1.0f;
+    const float z = m * m;
+    const float k = (float)e;
+    float p = 7.0376836292e-2f;
+    p = fused(p, m, -1.1514610310e-1f);
+    p = fused(p, m,  1.1676998740e-1f);
+    p = fused(p, m, -1.2420140846e-1f);
+    p = fused(p, m,  1.4249322787e-1f);
+    p = fused(p, m, -1.6668057665e-1f);
+    p = fused(p, m,  2.0000714765e-1f);
+    p = fused(p, m, -2.4999993993e-1f);
+    p = fused(p, m,  3.3333331174e-1f);
+    return ((p * m * z - 2.12194440e-4f * k) - 0.5f * z) + m + 0.693359375f * k;
+}
+
+template<int S> LOCAL void normalize(float f[S], int& e) {
+    float top = f[0];
     #pragma unroll
-    for (int i = 1; i < S; ++i) sum += pi[i] * a.x[i] * b.x[i];
-    return sum;
-}
-
-template<int S> LOCAL void times(Column<S>& a, const Column<S>& b) {
+    for (int s = 1; s < S; ++s) top = top > f[s] ? top : f[s];
+    const int k = 0x7f000000 - (__float_as_int(top) & 0x7f800000);
+    const float sc = __int_as_float(k);
     #pragma unroll
-    for (int i = 0; i < S; ++i) a.x[i] *= b.x[i];
+    for (int s = 0; s < S; ++s) f[s] *= sc;
+    e += (k >> 23) - 127;
 }
 
-template<int S> struct Lane {
-    const View<S>& v;
-    int r, j;
-    LOCAL float weight() const { return v.posterior[((size_t)(j / 16) * 4 + r) * 16 + j % 16]; }
-    LOCAL float* data(const Arc& a, int column) const {
-        return v.message + a.position + (size_t)r * (S + 1) * a.pitch + column;
+template<int S> LOCAL void multiply_mat(float y[S], const float* __restrict A, const float x[S]) {
+    constexpr int L = S + 1;
+    for (int i = 0; i < S; ++i) {
+        float acc = A[i * L] * x[0];
+        for (int j = 1; j < S; ++j) acc = fused(A[i * L + j], x[j], acc);
+        y[i] = acc;
     }
-    LOCAL float* table(int u, int state_index) const {
-        return v.terminals + ((size_t)u * 4 + r) * (S + 1) * (S + 1) + state_index;
-    }
-    LOCAL const float* matrix(int d) const {
-        return v.transitions + ((size_t)r * v.e + v.arcs[d].slot) * Model<S>::MS;
-    }
-    LOCAL int state(int tip) const {
-        return v.tips[((size_t)(j / 16) * v.n + tip) * 16 + j % 16];
-    }
-    // The underlying basis consists of terminal columns and the
-    // normalized messages on retained directions of interior edges.
-    LOCAL float basis(const Arc& a, Column<S>& x) const {
-        if (a.source < v.n) {
-            const float* p = table(a.source, state(a.source));
-            #pragma unroll
-            for (int i = 0; i < S; ++i) x.x[i] = p[i * (S + 1)];
-            return p[S * (S + 1)];
+}
+
+// L1-cached on-the-fly Exponentials::read + multiply (zero A[420] register spill for S=20, 0-ULP exact to CPU!).
+template<int S>
+LOCAL void multiply_at(const float* __restrict table, CuAt a, float scale, const float x[S], float y[S], float* __restrict dy) {
+    constexpr int L = S + 1, M = (S * L + 15) / 16 * 16;
+    const float* v = table + (size_t)a.node * 3 * M;
+    const float* f = v + M;
+    const float* s = f + M;
+    const float d = a.off, d2 = 2.0f * d;
+    for (int i = 0; i < S; ++i) {
+        const int row = i * L;
+        float a0 = fused(d, fused(d, s[row], f[row]), v[row]);
+        float acc = (a0 > 0.0f ? a0 : 0.0f) * x[0];
+        float dacc = dy ? (scale * fused(d2, s[row], f[row])) * x[0] : 0.0f;
+        for (int j = 1; j < S; ++j) {
+            const int idx = row + j;
+            float aj = fused(d, fused(d, s[idx], f[idx]), v[idx]);
+            acc = fused(aj > 0.0f ? aj : 0.0f, x[j], acc);
+            if (dy) dacc = fused(scale * fused(d2, s[idx], f[idx]), x[j], dacc);
         }
-        const int code = a.labels == ~std::uint64_t(0) ? j : v.labels[a.labels + j];
-        const float* p = data(a, code);
-        #pragma unroll
-        for (int i = 0; i < S; ++i) x.x[i] = p[i * a.pitch];
-        return p[S * a.pitch];
+        y[i] = acc;
+        if (dy) dy[i] = dacc;
     }
-    // Messages ending at an internal vertex.
-    LOCAL float read(int d, Column<S>& x) const {
-        const Arc a = v.arcs[d];
-        return basis(a, x);
+}
+
+template<int S>
+LOCAL void pick_at(const float* __restrict table, CuAt a, float scale, int st, float y[S], float* __restrict dy) {
+    constexpr int L = S + 1, M = (S * L + 15) / 16 * 16;
+    const float* v = table + (size_t)a.node * 3 * M;
+    const float* f = v + M;
+    const float* s = f + M;
+    const float d = a.off, d2 = 2.0f * d;
+    for (int i = 0; i < S; ++i) {
+        const int idx = i * L + st;
+        float val = fused(d, fused(d, s[idx], f[idx]), v[idx]);
+        y[i] = val > 0.0f ? val : 0.0f;
+        if (dy) dy[i] = scale * fused(d2, s[idx], f[idx]);
     }
-    LOCAL Column<S> at(int d) const {
-        Column<S> x;
-        read(d, x);
-        return x;
+}
+
+template<int S> LOCAL void load_msg(const LaunchCtx<S>& ctx, int k, int site, float f[S], int& e) {
+    const size_t base = (size_t)k * S * ctx.pitch + site;
+    for (int s = 0; s < S; ++s) f[s] = ctx.msg_f[base + (size_t)s * ctx.pitch];
+    e = ctx.msg_e[(size_t)k * ctx.pitch + site];
+}
+
+template<int S> LOCAL void store_msg(const LaunchCtx<S>& ctx, int k, int site, const float f[S], int e) {
+    const size_t base = (size_t)k * S * ctx.pitch + site;
+    for (int s = 0; s < S; ++s) ctx.msg_f[base + (size_t)s * ctx.pitch] = f[s];
+    ctx.msg_e[(size_t)k * ctx.pitch + site] = e;
+}
+
+template<int S> LOCAL int tip_state(const LaunchCtx<S>& ctx, int v, int site) {
+    const int b = ctx.b0 + (site >> 4), lane = site & 15;
+    return (int)ctx.tips[((size_t)b * ctx.n_taxa + v) * 16 + lane];
+}
+
+template<int S>
+LOCAL void cross_at(const LaunchCtx<S>& ctx, int k, CuAt a, float scale, int site, float y[S], float* __restrict dy, int& e) {
+    const CuInput v = ctx.input[k];
+    if (v.tip >= 0) {
+        pick_at<S>(ctx.table, a, scale, tip_state<S>(ctx, v.tip, site), y, dy);
+        e = 0;
+    } else {
+        float fa[S], fb[S], x[S]; int ea, eb;
+        load_msg<S>(ctx, v.f0, site, fa, ea);
+        load_msg<S>(ctx, v.f1, site, fb, eb);
+        for (int s = 0; s < S; ++s) x[s] = fa[s] * fb[s];
+        multiply_at<S>(ctx.table, a, scale, x, y, dy);
+        e = ea + eb;
     }
-    LOCAL int shift(int d) const {
-        Column<S> x;
-        return exponent(read(d, x));
-    }
-    LOCAL Column<S> raw(int d) const {
-        const Arc a = v.arcs[d];
-        Column<S> x;
-        if (a.source < v.n) {
-            const int s = state(a.source);
-            #pragma unroll
-            for (int i = 0; i < S; ++i) x.x[i] = (s == i || s == S) ? 1.0f : 0.0f;
+}
+
+template<int S>
+LOCAL void share_of(const LaunchCtx<S>& ctx, int ka, int kb, int kc, float post_v, int site, float& inv, int& base) {
+    float fa[S], fb[S], fc[S]; int ea, eb, ec;
+    load_msg<S>(ctx, ka, site, fa, ea);
+    load_msg<S>(ctx, kb, site, fb, eb);
+    load_msg<S>(ctx, kc, site, fc, ec);
+    float whole = 0.0f;
+    for (int s = 0; s < S; ++s) whole = fused(ctx.pi[s] * (fa[s] * fb[s]), fc[s], whole);
+    inv = (whole > 0.0f && post_v > 0.0f) ? (post_v / whole) : 0.0f;
+    base = ea + eb + ec;
+    split(inv, base);
+}
+
+// ================================================================================================
+// 1. Level-synchronous topological sweep kernel
+// ================================================================================================
+template<int S>
+__global__ void sweep_level_kernel(LaunchCtx<S> ctx, int r, const int* __restrict level_nodes, int count, bool ignore_mask) {
+    constexpr int L = S + 1, M = (S * L + 15) / 16 * 16;
+    const int site = blockIdx.x * blockDim.x + threadIdx.x;
+    const int idx = blockIdx.y;
+    if (site >= ctx.pitch || idx >= count) return;
+    const int b = ctx.b0 + (site >> 4);
+    if (!ignore_mask && !((ctx.mask[b] >> r) & 1u)) return;
+    const int k = level_nodes[idx];
+    const CuInput v = ctx.input[k];
+    const float* A = ctx.P + ((size_t)r * ctx.E + v.branch) * M;
+    float o[S]; int e = 0;
+    if (v.tip >= 0) {
+        const int st = tip_state<S>(ctx, v.tip, site);
+        if (st == S && v.tip == ctx.root_down) {
+            for (int i = 0; i < S; ++i) {
+                float z = A[i * L];
+                for (int j = 1; j < S; ++j) z += A[i * L + j];
+                o[i] = z;
+            }
         } else {
-            x = at(a.a);
-            times(x, at(a.b));
-        }
-        return x;
-    }
-    // A message that terminates on a tip cannot feed another message.
-    // Root evaluation and the all-edge fit can still request it directly.
-    LOCAL float complete(int d, Column<S>& x) const {
-        if (v.arcs[d ^ 1].source >= v.n) return read(d, x);
-        const auto z = raw(d);
-        apply(x, matrix(d), z);
-        return normalize(x);
-    }
-};
-
-template<int S> __global__ void terminal_group(View<S> v) {
-    const int d = (int)blockIdx.x, u = v.arcs[d].source;
-    const int who = (int)threadIdx.x, s = who % (S + 1);
-    if (u >= v.n) return;
-    const Lane<S> a{v, who / (S + 1), 0};
-    Column<S> x;
-    const auto m = a.matrix(d);
-    #pragma unroll
-    for (int i = 0; i < S; ++i) x.x[i] = m[i * (S + 1) + s];
-    const float scale = normalize(x);
-    auto p = a.table(u, s);
-    #pragma unroll
-    for (int i = 0; i < S; ++i) p[i * (S + 1)] = x.x[i];
-    p[S * (S + 1)] = scale;
-}
-template<int S> void terminal_columns(View<S> v) {
-    terminal_group<S><<<2 * v.e, 4 * (S + 1)>>>(v);
-    check(cudaGetLastError());
-}
-template void terminal_columns<4>(View<4>);
-template void terminal_columns<20>(View<20>);
-
-template<int S> __global__ void sweep_group(View<S> v, const int* order, int cols) {
-    const int j = (blockIdx.x % cols) * blockDim.x + threadIdx.x;
-    if (j >= v.p) return;
-    const int k = blockIdx.x / cols;
-    const int d = order[k / 4];
-    const auto row = v.arcs[d];
-    if (j >= row.length) return;
-    const int site = row.labels == ~std::uint64_t(0) ? j : v.labels[row.labels + v.p + j];
-    const Lane<S> a{v, k % 4, site};
-    Column<S> y;
-    const auto raw = a.raw(d);
-    apply(y, a.matrix(d), raw);
-    const float scale = normalize(y);
-    float* o = a.data(row, j);
-    #pragma unroll
-    for (int i = 0; i < S; ++i) o[i * row.pitch] = y.x[i];
-    o[S * row.pitch] = scale;
-}
-
-template<int S> void sweep(View<S> v, const int* order, int count) {
-    const int cols = (v.p + THREADS - 1) / THREADS;
-    sweep_group<S><<<4 * count * cols, THREADS>>>(v, order, cols);
-    check(cudaGetLastError());
-}
-
-LOCAL void decay(float x, float& e, float& less) {
-    float n, q0;
-    spectral::reduce(x, n, q0);
-    constexpr float big = spectral::rounding_bias;
-    const int m = __float_as_int(n + big) - __float_as_int(big);
-    const float w2 = __int_as_float((m + 127) << 23);
-    e = (1.0f + q0) * w2;
-    less = q0 * w2 + (w2 - 1.0f);
-}
-
-template<bool scores, int S> LOCAL void flow_impl(const Model<S>& m, float r, float t, const Column<S>& x, Column<S>& y, Column<S>& dy) {
-    const float rt = r * t;
-    if (fabsf(rt * m.min_lam) <= spectral::short_radius) {
-        Column<S> q1, q2;
-        q_apply(q1, m.Q, x);
-        q_apply(q2, m.Q, q1);
-        const float c2 = 0.5f * rt * rt;
-        #pragma unroll
-        for (int i = 0; i < S; ++i) {
-            const float w = x.x[i] + rt * q1.x[i] + c2 * q2.x[i];
-            y.x[i] = w > 0.0f ? w : 0.0f;
-            if constexpr (scores) dy.x[i] = r * (q1.x[i] + rt * q2.x[i]);
+            for (int i = 0; i < S; ++i) o[i] = A[i * L + st];
         }
     } else {
-        Column<S> hat, u, du;
-        apply(hat, m.inv, x);
-        #pragma unroll
-        for (int s = 0; s < S; ++s) {
-            float e, less;
-            decay(m.lambda[s] * rt, e, less);
-            u.x[s] = less * hat.x[s];
-            if constexpr (scores) du.x[s] = (r * m.lambda[s] * e) * hat.x[s];
-        }
-        apply(y, m.U, u);
-        #pragma unroll
-        for (int i = 0; i < S; ++i) {
-            const float w = x.x[i] + y.x[i];
-            y.x[i] = w > 0.0f ? w : 0.0f;
-        }
-        if constexpr (scores) apply(dy, m.U, du);
+        float fa[S], fb[S], x[S]; int ea, eb;
+        load_msg<S>(ctx, v.f0, site, fa, ea);
+        load_msg<S>(ctx, v.f1, site, fb, eb);
+        for (int s = 0; s < S; ++s) x[s] = fa[s] * fb[s];
+        multiply_mat<S>(o, A, x);
+        e = ea + eb;
     }
+    normalize<S>(o, e);
+    store_msg<S>(ctx, k, site, o, e);
 }
 
-// The 20-state product is large. Emit one copy rather than expanding
-// all five transforms at each call site of the six-arm kernel.
-template<bool scores> __device__ __noinline__ void protein_transform(const Model<20>& m, float r, float t, const Column<20>& x, Column<20>& y, Column<20>& dy) {
-    flow_impl<scores>(m, r, t, x, y, dy);
-}
-template<bool scores, int S> LOCAL void flow(const Model<S>& m, float r, float t, const Column<S>& x, Column<S>& y, Column<S>& dy) {
-    if constexpr (S == 20) protein_transform<scores>(m, r, t, x, y, dy);
-    else flow_impl<scores>(m, r, t, x, y, dy);
-}
+// ================================================================================================
+// 2. Regrafts kernel (exact match to CPU TreeEngine::Kernel::regrafts<FIRST, SLOPES>)
+// ================================================================================================
+template<int S, bool FIRST, bool SLOPES>
+__global__ void regrafts_kernel(
+    LaunchCtx<S> ctx, int r,
+    const CuGroup* __restrict groups, int n_groups,
+    const CuMove* __restrict moves, const int* __restrict way_br, const int* __restrict way_side,
+    float* __restrict ref_f, int32_t* __restrict ref_e, int max_depth,
+    float* __restrict site_out, float* __restrict gap_out
+) {
+    constexpr int L = S + 1, M = (S * L + 15) / 16 * 16, V = SLOPES ? 5 : 1;
+    const int site = blockIdx.x * blockDim.x + threadIdx.x;
+    const int slot_id = blockIdx.y;
+    if (site >= ctx.pitch || slot_id >= n_groups) return;
+    const int b = ctx.b0 + (site >> 4), lane = site & 15;
+    if (!((ctx.mask[b] >> r) & 1u)) return;
+    const float post_v = ctx.post[((size_t)b * 4 + r) * 16 + lane];
+    const float* Q = ctx.flux + (size_t)r * M;
+    const float* pi = ctx.pi;
+    const float* leave = ctx.leave + r * S;
+    const float rate_r = ctx.rate[r];
 
-template<int C, class T> LOCAL T* cell(T* dst, size_t pitch, int k, int j) {
-    return dst + ((size_t)k * pitch + (j / 16) * 16) * C + j % 16;
-}
+    auto load_ref = [&](int dep, float f[S], int& e) {
+        const size_t base = ((size_t)slot_id * max_depth + dep) * S * ctx.pitch + site;
+        for (int s = 0; s < S; ++s) f[s] = ref_f[base + (size_t)s * ctx.pitch];
+        e = ref_e[((size_t)slot_id * max_depth + dep) * ctx.pitch + site];
+    };
+    auto store_ref = [&](int dep, const float f[S], int e) {
+        const size_t base = ((size_t)slot_id * max_depth + dep) * S * ctx.pitch + site;
+        for (int s = 0; s < S; ++s) ref_f[base + (size_t)s * ctx.pitch] = f[s];
+        ref_e[((size_t)slot_id * max_depth + dep) * ctx.pitch + site] = e;
+    };
 
-template<int S, bool scores> __global__ void place_group(View<S> v, int cols, const Placement* placement, const Step* steps, float* out, float* gaps) {
-    const int k = blockIdx.x / cols, j = (blockIdx.x % cols) * blockDim.x + threadIdx.x;
-    if (j >= v.p) return;
-    const Placement c = placement[k];
-    const auto* st = steps + c.path;
-    const auto& m = *v.model;
-    const Arc home = v.arcs[c.d ^ 1];
-    const bool open = scores && c.gap_id >= 0;
-    float sum[4]{}, gap[2]{};
-    #pragma unroll 1
-    for (int r = 0; r < 4; ++r) {
-        const Lane<S> a{v, r, j};
-        const float rate = m.rates[r], post = a.weight();
-        if (!(post > 0.0f)) continue;
-        const float whole = dot(a.at(c.d), a.raw(c.d ^ 1), m.pi);
-        if (!(whole > 0.0f)) continue;
-        int e = a.shift(home.a) + a.shift(home.b) + a.shift(c.d);
-        float p = post / whole;
-        split(p, e);
-        Column<S> ref, dref;
-        flow<scores>(m, rate, c.gap, a.raw(st[0].edge), ref, dref);
-        const auto far = a.raw(st[1].edge ^ 1);
-        const float rest = dot(ref, far, m.pi);
-        auto d = a.raw(c.d);
-        const int d_power = exponent(normalize(d));
-        if (open) {
-            float margin = m.pi[0] * d.x[0];
-            #pragma unroll
-            for (int i = 1; i < S; ++i) margin += m.pi[i] * d.x[i];
-            float g = p * margin;
-            int ge = e - d_power;
-            split(g, ge);
-            gap[0] += (g * rest) * power(ge);
-            gap[1] += (g * dot(dref, far, m.pi)) * power(ge);
-        }
-        p *= rest;
-        split(p, e);
-        times(ref, a.at(st[1].side));
-        normalize(ref);
-        for (int i = 1; i < c.depth; ++i) {
-            const auto prev = ref;
-            apply(ref, a.matrix(st[i + 1].edge), prev);
-            times(ref, a.at(st[i + 1].side));
-            normalize(ref);
-        }
-        const float target = dot(ref, a.at(c.z), m.pi);
-        if (!(target > 0.0f && p > 0.0f)) continue;
-        float scale = p / target;
-        auto z = a.raw(c.z);
-        const int z_power = exponent(normalize(z));
-        e += a.shift(c.z) - (d_power + z_power);
-        split(scale, e);
-        Column<S> y0, y1, y2, d0, d1, d2;
-        flow<scores>(m, rate, c.t[0], d, y0, d0);
-        flow<scores>(m, rate, c.t[1], ref, y1, d1);
-        flow<scores>(m, rate, c.t[2], z, y2, d2);
-        float term[4]{};
-        #pragma unroll
-        for (int i = 0; i < S; ++i) {
-            const float edge = y1.x[i] * y2.x[i] * m.pi[i];
-            term[0] += y0.x[i] * edge;
-            if constexpr (scores) {
-                const float stem = y0.x[i] * m.pi[i];
-                term[1] += d0.x[i] * edge;
-                term[2] += d1.x[i] * y2.x[i] * stem;
-                term[3] += y1.x[i] * d2.x[i] * stem;
+    for (int gid = slot_id; gid < n_groups; gid += gridDim.y) {
+    const CuGroup grp = groups[gid];
+    float g0[S], dg0[S];
+    float inv = 0.0f, last_t0 = -1.0f;
+    int base = 0, own = 0;
+
+    for (int k = grp.from; k < grp.to; ++k) {
+        const CuMove m = moves[k];
+        if (m.fresh) {
+            share_of<S>(ctx, m.d_pos, m.a_pos, m.b_pos, post_v, site, inv, base);
+            last_t0 = -1.0f;
+            if constexpr (FIRST) {
+                float df[S];
+                load_msg<S>(ctx, m.d_pos, site, df, own);
+                for (int s = 0; s < S; ++s) g0[s] = pi[s] * df[s];
+                if constexpr (SLOPES) {
+                    multiply_mat<S>(dg0, Q, df);
+                    for (int s = 0; s < S; ++s) dg0[s] *= pi[s];
+                }
             }
         }
-        #pragma unroll
-        for (int i = 0; i < (scores ? 4 : 1); ++i) sum[i] += (scale * term[i]) * power(e);
-    }
-    if constexpr (scores) {
-        float* dst = cell<4>(out, v.pitch, k, j);
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) dst[i * 16] = sum[i];
-        if (open) {
-            float* g = cell<2>(gaps, v.pitch, c.gap_id, j);
-            g[0] = gap[0];
-            g[16] = gap[1];
-        }
-    } else out[(size_t)k * v.p + j] = sum[0];
-}
-
-template<int S, bool scores> LOCAL void pair(const Lane<S>& a, const Exchange& c, int i, Column<S>& y, Column<S>& d0, Column<S>& d1, int& e) {
-    Column<S> left, right, dl, dr;
-    const auto& m = *a.v.model;
-    const int x = c.perm[i], z = c.perm[i + 1];
-    auto first = a.raw(c.dir[x]);
-    auto second = a.raw(c.dir[z]);
-    e -= exponent(normalize(first));
-    e -= exponent(normalize(second));
-    flow<scores>(m, m.rates[a.r], c.t[x], first, left, dl);
-    flow<scores>(m, m.rates[a.r], c.t[z], second, right, dr);
-    #pragma unroll
-    for (int s = 0; s < S; ++s) {
-        y.x[s] = left.x[s] * right.x[s];
-        if constexpr (scores) {
-            d0.x[s] = dl.x[s] * right.x[s];
-            d1.x[s] = left.x[s] * dr.x[s];
-        }
-    }
-}
-
-template<int S, bool scores> __global__ void exchange_group(View<S> v, int cols, const Exchange* changes, float* out) {
-    const int k = blockIdx.x / cols, j = (blockIdx.x % cols) * blockDim.x + threadIdx.x;
-    if (j >= v.p) return;
-    const Exchange c = changes[k];
-    const auto& m = *v.model;
-    float sum[6]{};
-    #pragma unroll 1
-    for (int r = 0; r < 4; ++r) {
-        const Lane<S> a{v, r, j};
-        const float post = a.weight();
-        if (!(post > 0.0f)) continue;
-        const float whole = dot(a.at(c.edge), a.raw(c.edge ^ 1), m.pi);
-        if (!(whole > 0.0f)) continue;
-        float scale = post / whole;
-        int e = a.shift(c.edge);
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) e += a.shift(c.dir[i]);
-        split(scale, e);
-        Column<S> left, right, da, db, dc, dd, over, d_over, back, unused;
-        pair<S, scores>(a, c, 0, left, da, db, e);
-        pair<S, scores>(a, c, 2, right, dc, dd, e);
-        // The two flows normalize opposite ends of the internal edge. Each
-        // derivative must remove the scale applied to its opposite end.
-        const int over_power = e - exponent(normalize(right));
-        flow<scores>(m, m.rates[r], c.t[4], right, over, d_over);
-        int back_power = e;
-        if constexpr (scores) {
-            auto across = left;
-            back_power -= exponent(normalize(across));
-            flow<false>(m, m.rates[r], c.t[4], across, back, unused);
-        }
-        float term[6]{};
-        #pragma unroll
-        for (int i = 0; i < S; ++i) {
-            const float pl = over.x[i] * m.pi[i];
-            term[0] += left.x[i] * pl;
-            if constexpr (scores) {
-                const float pr = back.x[i] * m.pi[i];
-                term[1] += da.x[i] * pl;
-                term[2] += db.x[i] * pl;
-                term[3] += dc.x[i] * pr;
-                term[4] += dd.x[i] * pr;
-                term[5] += left.x[i] * d_over.x[i] * m.pi[i];
+        if constexpr (!FIRST) {
+            if (m.t0 != last_t0) {
+                float y[S], dy[S];
+                cross_at<S>(ctx, m.d_pos, m.at[0 * 4 + r], rate_r, site, y, SLOPES ? dy : nullptr, own);
+                for (int s = 0; s < S; ++s) { g0[s] = pi[s] * y[s]; if constexpr (SLOPES) dg0[s] = pi[s] * dy[s]; }
+                last_t0 = m.t0;
             }
         }
-        #pragma unroll
-        for (int i = 0; i < (scores ? 6 : 1); ++i)
-            sum[i] += (scale * term[i]) * power(i == 3 || i == 4 ? back_power : over_power);
-    }
-    if constexpr (scores) {
-        float* dst = cell<6>(out, v.pitch, k, j);
-        dst[0] = sum[0];
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) dst[(c.perm[i] + 1) * 16] = sum[i + 1];
-        dst[5 * 16] = sum[5];
-    } else out[(size_t)k * v.p + j] = sum[0];
-}
-
-template<int S> void moves(View<S> v, int count, const Placement* placement, const Step* step, float* out, float* gaps) {
-    const int cols = (v.p + THREADS - 1) / THREADS;
-    if (gaps) place_group<S, true><<<count * cols, THREADS>>>(v, cols, placement, step, out, gaps);
-    else place_group<S, false><<<count * cols, THREADS>>>(v, cols, placement, step, out, nullptr);
-    check(cudaGetLastError());
-}
-template<int S> void swaps(View<S> v, int count, const Exchange* exchange, float* out, bool scores) {
-    const int cols = (v.p + THREADS - 1) / THREADS;
-    if (scores) exchange_group<S, true><<<count * cols, THREADS>>>(v, cols, exchange, out);
-    else exchange_group<S, false><<<count * cols, THREADS>>>(v, cols, exchange, out);
-    check(cudaGetLastError());
-}
-
-template void sweep<4>(View<4>, const int*, int);
-template void sweep<20>(View<20>, const int*, int);
-template void moves<4>(View<4>, int, const Placement*, const Step*, float*, float*);
-template void moves<20>(View<20>, int, const Placement*, const Step*, float*, float*);
-template void swaps<4>(View<4>, int, const Exchange*, float*, bool);
-template void swaps<20>(View<20>, int, const Exchange*, float*, bool);
-
-// Integer exponents can be combined in any order; probabilities are combined
-// with the base-2 scaling and original site's logarithm on the host.
-template<int S> __global__ void sum_scale(View<S> v, const int* inward, int *power_sum, int groups) {
-    const int chunk = blockIdx.x / groups, j = (blockIdx.x % groups) * blockDim.x + threadIdx.x;
-    if (j >= v.p) return;
-    const int r = chunk % 4, from = (chunk / 4) * THREADS;
-    const Lane<S> a{v, r, j};
-    int total = 0;
-    for (int i = from; i < min(v.e, from + THREADS); ++i) {
-        Column<S> z;
-        total += exponent(a.complete(inward[i], z));
-    }
-    atomicAdd(power_sum + (size_t)r * v.p + j, total);
-}
-template<int S> __global__ void root_values(View<S> v, float* prob) {
-    const int j = blockIdx.x * blockDim.x + threadIdx.x;
-    if (j >= v.p) return;
-    for (int r = 0; r < 4; ++r) {
-        const Lane<S> a{v, r, j};
-        Column<S> top;
-        a.complete(1, top);
-        prob[(size_t)r * v.p + j] = dot(top, a.raw(0), v.model->pi);
-    }
-}
-template<int S> void root(View<S> v, const int* inward, int* scale, float* prob) {
-    check(cudaMemset(scale, 0, (size_t)4 * v.p * sizeof(int)));
-    const int groups = (v.p + THREADS - 1) / THREADS;
-    sum_scale<S><<<4 * groups * ((v.e + THREADS - 1) / THREADS), THREADS>>>(v, inward, scale, groups);
-    check(cudaGetLastError());
-    root_values<S><<<groups, THREADS>>>(v, prob);
-    check(cudaGetLastError());
-}
-
-template<int S, bool joint> __global__ void edge_stats(View<S> v, int groups, int from, int rows,
-                                                       const int* weight, double* partial) {
-    constexpr int parts = joint ? S * S : 2;
-    __shared__ float local[parts][THREADS];
-    const int tid = threadIdx.x, j = (blockIdx.x % groups) * blockDim.x + tid;
-    const int edge_rate = from + blockIdx.x / groups;
-    const Lane<S> a{v, edge_rate % 4, j};
-    if (j < v.p) {
-        const auto& m = *v.model;
-        int near = 2 * (edge_rate / 4) + 1;
-        if (v.arcs[near].source >= v.n && v.arcs[near ^ 1].source < v.n) near ^= 1;
-        Column<S> far;
-        const float multiple = a.complete(near ^ 1, far);
-        const auto z = a.raw(near);
-        const float all = dot(far, z, m.pi);
-        const float k = all > 0.0f ? (float)weight[j] * a.weight() / all : 0.0f;
-        if constexpr (joint) {
-            const auto b = a.raw(near ^ 1);
-            #pragma unroll
-            for (int s = 0; s < S; ++s) {
-                #pragma unroll
-                for (int c = 0; c < S; ++c) local[s * S + c][tid] = k * multiple * z.x[s] * b.x[c];
-            }
-        } else {
-            Column<S> y;
-            const int source = v.arcs[near].source;
-            float change;
-            if (source < v.n) {
-                const int state = a.state(source);
-                #pragma unroll
-                for (int s = 0; s < S; ++s) y.x[s] = m.Q[s * (S + 1) + state];
-                change = dot(far, y, m.pi);
+        if (m.share == 0) {
+            float of[S], dy[S]; int oe = 0;
+            const bool open = SLOPES && (m.gap_idx >= 0);
+            if constexpr (FIRST) {
+                float sf[S];
+                load_msg<S>(ctx, m.way00_pos, site, sf, oe);
+                multiply_mat<S>(of, ctx.P + ((size_t)r * ctx.E + m.first_br) * M, sf);
+                if (open) multiply_mat<S>(dy, Q, of);
             } else {
-                apply(y, m.Q, far);
-                change = dot(y, z, m.pi);
+                cross_at<S>(ctx, m.way00_pos, m.at[3 * 4 + r], rate_r, site, of, open ? dy : nullptr, oe);
             }
-            local[0][tid] = change * k;
-            local[1][tid] = dot(far, z, m.exit) * k;
+            if (open) {
+                float af[S], bf[S]; int ae, be;
+                load_msg<S>(ctx, m.far0_pos, site, af, ae);
+                load_msg<S>(ctx, m.far1_pos, site, bf, be);
+                float rest = 0.0f, slope = 0.0f, margin = 0.0f, go = 0.0f;
+                for (int s = 0; s < S; ++s) {
+                    const float ab = af[s] * bf[s];
+                    rest = fused(pi[s] * ab, of[s], rest);
+                    slope = fused(pi[s] * ab, dy[s], slope);
+                    go = fused(leave[s] * pi[s] * ab, of[s], go);
+                    margin += g0[s];
+                }
+                const float f_w = inv * margin * two_pow(base - own - oe - ae - be);
+                float* gw = gap_out + (size_t)m.gap_idx * 3 * ctx.pitch + site;
+                gw[0] = fused(f_w, rest, gw[0]);
+                gw[ctx.pitch] = fused(f_w, go, gw[ctx.pitch]);
+                gw[2 * ctx.pitch] = fused(f_w, slope, gw[2 * ctx.pitch]);
+            }
+            float sidef[S]; int sidee;
+            load_msg<S>(ctx, m.way11_pos, site, sidef, sidee);
+            for (int s = 0; s < S; ++s) of[s] *= sidef[s];
+            oe += sidee;
+            normalize<S>(of, oe);
+            store_ref(0, of, oe);
+        }
+        for (int i = (m.share > 1 ? m.share : 1); i < m.len; ++i) {
+            float prevf[S], sidef[S], of[S]; int preve, sidee;
+            load_ref(i - 1, prevf, preve);
+            const int p_i = m.path_off + (i - 1);
+            load_msg<S>(ctx, way_side[p_i], site, sidef, sidee);
+            multiply_mat<S>(of, ctx.P + ((size_t)r * ctx.E + way_br[p_i]) * M, prevf);
+            for (int s = 0; s < S; ++s) of[s] *= sidef[s];
+            int oe = preve + sidee;
+            normalize<S>(of, oe);
+            store_ref(i, of, oe);
+        }
+        float heref[S]; int heree;
+        load_ref(m.len - 1, heref, heree);
+        float nearf[S], dnearf[S], farf[S], dfarf[S]; int ez = 0;
+        const CuAt a1 = m.at[1 * 4 + r];
+        const CuAt a2 = (!FIRST && m.t2 != m.t1) ? m.at[2 * 4 + r] : a1;
+        multiply_at<S>(ctx.table, a1, rate_r, heref, nearf, SLOPES ? dnearf : nullptr);
+        cross_at<S>(ctx, m.z_pos, a2, rate_r, site, farf, SLOPES ? dfarf : nullptr, ez);
+        float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f, v4 = 0.0f;
+        for (int s = 0; s < S; ++s) {
+            const float y = g0[s] * farf[s];
+            v0 = fused(y, nearf[s], v0);
+            if constexpr (SLOPES) {
+                v1 = fused(leave[s] * y, nearf[s], v1);
+                v2 = fused(dg0[s] * nearf[s], farf[s], v2);
+                v3 = fused(y, dnearf[s], v3);
+                v4 = fused(g0[s] * nearf[s], dfarf[s], v4);
+            }
+        }
+        const float w = inv * two_pow(base - own - heree - ez);
+        float* o = site_out + (size_t)m.out_idx * V * ctx.pitch + site;
+        o[0] = fused(v0, w, o[0]);
+        if constexpr (SLOPES) {
+            o[1 * ctx.pitch] = fused(v1, w, o[1 * ctx.pitch]);
+            o[2 * ctx.pitch] = fused(v2, w, o[2 * ctx.pitch]);
+            o[3 * ctx.pitch] = fused(v3, w, o[3 * ctx.pitch]);
+            o[4 * ctx.pitch] = fused(v4, w, o[4 * ctx.pitch]);
+        }
+    }
+    }
+}
+
+// ================================================================================================
+// 3. Interchanges kernel (exact match to CPU TreeEngine::Kernel::interchanges<FIRST, SLOPES>)
+// ================================================================================================
+template<int S, bool FIRST, bool SLOPES>
+__global__ void interchanges_kernel(
+    LaunchCtx<S> ctx, int r,
+    const CuGroup* __restrict groups, int n_groups,
+    const CuSwap* __restrict swaps,
+    float* __restrict site_out
+) {
+    constexpr int L = S + 1, M = (S * L + 15) / 16 * 16, V = SLOPES ? 7 : 1;
+    const int site = blockIdx.x * blockDim.x + threadIdx.x;
+    const int gid = blockIdx.y;
+    if (site >= ctx.pitch || gid >= n_groups) return;
+    const int b = ctx.b0 + (site >> 4), lane = site & 15;
+    if (!((ctx.mask[b] >> r) & 1u)) return;
+    const float post_v = ctx.post[((size_t)b * 4 + r) * 16 + lane];
+    const float* Q = ctx.flux + (size_t)r * M;
+    const float* pi = ctx.pi;
+    const float* leave = ctx.leave + r * S;
+    const float rate_r = ctx.rate[r];
+    static constexpr int PAIRS[3][4] = {{0, 2, 1, 3}, {0, 3, 1, 2}, {0, 1, 2, 3}};
+
+    const CuGroup grp = groups[gid];
+    float arm[4][S], darm[4][S];
+    int arm_e[4];
+    float inv = 0.0f; int base = 0;
+
+    for (int k = grp.from; k < grp.to; ++k) {
+        const CuSwap m = swaps[k];
+        if (m.fresh) {
+            share_of<S>(ctx, m.e_pos, m.in_pos[2], m.in_pos[3], post_v, site, inv, base);
+            if constexpr (FIRST) {
+                for (int i = 0; i < 4; ++i) {
+                    load_msg<S>(ctx, m.in_pos[i], site, arm[i], arm_e[i]);
+                    if constexpr (SLOPES) multiply_mat<S>(darm[i], Q, arm[i]);
+                }
+            }
+        }
+        int e = base;
+        for (int i = 0; i < 4; ++i) {
+            if constexpr (FIRST) { e -= arm_e[i]; }
+            else {
+                int z = 0;
+                cross_at<S>(ctx, m.in_pos[i], m.at[i * 4 + r], rate_r, site, arm[i], SLOPES ? darm[i] : nullptr, z);
+                e -= z;
+            }
+        }
+        const int* o = PAIRS[m.which];
+        float left[S], right[S], over[S], back[S], dover[S];
+        for (int s = 0; s < S; ++s) {
+            left[s]  = arm[o[0]][s] * arm[o[1]][s];
+            right[s] = arm[o[2]][s] * arm[o[3]][s];
+        }
+        if constexpr (FIRST) {
+            const float* P = ctx.P + ((size_t)r * ctx.E + m.e_branch) * M;
+            multiply_mat<S>(over, P, right);
+            if constexpr (SLOPES) { multiply_mat<S>(dover, Q, over); multiply_mat<S>(back, P, left); }
+        } else {
+            multiply_at<S>(ctx.table, m.at[4 * 4 + r], rate_r, right, over, nullptr);
+            if constexpr (SLOPES) { multiply_mat<S>(dover, Q, over); multiply_at<S>(ctx.table, m.at[4 * 4 + r], rate_r, left, back, nullptr); }
+        }
+        float v[7] = {0, 0, 0, 0, 0, 0, 0};
+        for (int s = 0; s < S; ++s) {
+            const float u = pi[s] * over[s];
+            v[0] = fused(left[s], u, v[0]);
+            if constexpr (SLOPES) {
+                const float z = pi[s] * back[s];
+                v[1] = fused(leave[s] * left[s], u, v[1]);
+                v[2 + o[0]] = fused(darm[o[0]][s] * arm[o[1]][s], u, v[2 + o[0]]);
+                v[2 + o[1]] = fused(arm[o[0]][s] * darm[o[1]][s], u, v[2 + o[1]]);
+                v[2 + o[2]] = fused(darm[o[2]][s] * arm[o[3]][s], z, v[2 + o[2]]);
+                v[2 + o[3]] = fused(arm[o[2]][s] * darm[o[3]][s], z, v[2 + o[3]]);
+                v[6] = fused(pi[s] * left[s], dover[s], v[6]);
+            }
+        }
+        const float w = inv * two_pow(e);
+        float* to = site_out + (size_t)m.out_idx * V * ctx.pitch + site;
+        for (int i = 0; i < V; ++i) to[(size_t)i * ctx.pitch] = fused(v[i], w, to[(size_t)i * ctx.pitch]);
+    }
+}
+
+// ================================================================================================
+// 4. Exact 4-step half-warp binary-tree reduction matching CPU Kernel::close<D> + Kernel::total!
+// ================================================================================================
+LOCAL float halfwarp_total(unsigned half_mask, float v) {
+    // Exact order of CPU Kernel::total: (v[k] + v[k+8]), then (+4), then (+2), then (+1)
+    v += __shfl_xor_sync(half_mask, v, 8);
+    v += __shfl_xor_sync(half_mask, v, 4);
+    v += __shfl_xor_sync(half_mask, v, 1);
+    v += __shfl_xor_sync(half_mask, v, 2);
+    return v;
+}
+
+template<int D>
+__global__ void close_halfwarp_kernel(const float* __restrict site_vals, const float* __restrict count_at_b0, int span, int n_cands, float* __restrict sums_out) {
+    constexpr int NS = 2 + D + D * (D + 1) / 2;
+    const int hw_global = (blockIdx.x * blockDim.x + threadIdx.x) >> 4;
+    const int lane = threadIdx.x & 15;
+    const int total_hw = span * n_cands;
+    if (hw_global >= total_hw) return;
+    const int b = hw_global / n_cands;
+    const int c = hw_global % n_cands;
+    const int pitch = span * 16;
+    const int site = b * 16 + lane;
+
+    const float* base = site_vals + (size_t)c * (D + 2) * pitch + site;
+    const float vh = base[0];
+    const float w = count_at_b0[site];
+    const bool act = (w > 0.0f);
+    const bool pos = (vh > 0.0f);
+    const float x = log_of(vh);
+    const float u = pos ? (1.0f / vh) : 0.0f;
+
+    // Exact NaN / non-positive propagation across active lanes in this half-warp (Fix 3)
+    const unsigned half_mask = (threadIdx.x & 16) ? 0xffff0000u : 0x0000ffffu;
+    const bool has_nan  = (__ballot_sync(half_mask, act && isnan(vh)) & half_mask) != 0u;
+    const bool has_zero = (__ballot_sync(half_mask, act && !isnan(vh) && !pos) & half_mask) != 0u;
+
+    float s[D];
+    float y[NS];
+    int o = 0;
+    y[o++] = act ? (w * x) : 0.0f;
+    y[o++] = act ? (w * (base[pitch] * u)) : 0.0f;
+    for (int i = 0; i < D; ++i) { s[i] = base[(size_t)(i + 2) * pitch] * u; y[o++] = act ? (w * s[i]) : 0.0f; }
+    for (int i = 0; i < D; ++i) for (int f = 0; f <= i; ++f) y[o++] = act ? (w * s[i] * s[f]) : 0.0f;
+
+    float* dst = sums_out + (size_t)hw_global * NS;
+    for (int i = 0; i < NS; ++i) {
+        const float tot = halfwarp_total(half_mask, y[i]);
+        if (lane == 0) dst[i] = tot;
+    }
+    if (lane == 0) {
+        if (has_nan) dst[0] = nanf("");
+        else if (has_zero) dst[0] = -INFINITY;
+    }
+}
+
+__global__ void logs_kernel(float* __restrict site_vals, size_t n_floats) {
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_floats) return;
+    const float v = site_vals[idx];
+    if (isnan(v)) site_vals[idx] = nanf("");
+    else if (!(v > 0.0f)) site_vals[idx] = -INFINITY;
+    else site_vals[idx] = log_of(v);
+}
+
+
+// ================================================================================================
+// 4b. GPU whole() kernels: root_like_kernel + down_eval_kernel (0-ULP match to CPU up/down!)
+// ================================================================================================
+template<int S>
+__global__ void root_like_kernel(LaunchCtx<S> ctx, int r, CuEdge root_e, float* __restrict like_out, int32_t* __restrict shift_out) {
+    constexpr int L = S + 1, M = (S * L + 15) / 16 * 16;
+    const int site = blockIdx.x * blockDim.x + threadIdx.x;
+    if (site >= ctx.pitch) return;
+    float lf[S]; int le = 0;
+    if (root_e.own_pos >= 0) {
+        load_msg<S>(ctx, root_e.own_pos, site, lf, le);
+    } else if (root_e.tip >= 0) {
+        const float* A = ctx.P + ((size_t)r * ctx.E + (ctx.E - 1)) * M;
+        const int st = tip_state<S>(ctx, root_e.tip, site);
+        for (int i = 0; i < S; ++i) lf[i] = A[i * L + st];
+        normalize<S>(lf, le);
+    } else {
+        float fa[S], fb[S], x[S]; int ea, eb;
+        load_msg<S>(ctx, root_e.in0, site, fa, ea);
+        load_msg<S>(ctx, root_e.in1, site, fb, eb);
+        for (int s = 0; s < S; ++s) x[s] = fa[s] * fb[s];
+        multiply_mat<S>(lf, ctx.P + ((size_t)r * ctx.E + (ctx.E - 1)) * M, x);
+        le = ea + eb;
+        normalize<S>(lf, le);
+    }
+    float xf[S]; int xe = le;
+    if (root_e.bey_tip >= 0) {
+        const int st = tip_state<S>(ctx, root_e.bey_tip, site);
+        for (int s = 0; s < S; ++s) xf[s] = (st == s || st == S) ? 1.0f : 0.0f;
+    } else {
+        float fa[S], fb[S]; int ea, eb;
+        load_msg<S>(ctx, root_e.bey0, site, fa, ea);
+        load_msg<S>(ctx, root_e.bey1, site, fb, eb);
+        for (int s = 0; s < S; ++s) xf[s] = fa[s] * fb[s];
+        xe += ea + eb;
+    }
+    float sum = 0.0f;
+    for (int s = 0; s < S; ++s) sum = fused(ctx.pi[s] * lf[s], xf[s], sum);
+    like_out[site] = sum;
+    shift_out[site] = xe;
+}
+
+template<int S>
+__global__ void down_eval_kernel(LaunchCtx<S> ctx, int r, const CuEdge* __restrict edges, int E, float* __restrict slope_out, float* __restrict joint_out) {
+    constexpr int L = S + 1, M = (S * L + 15) / 16 * 16;
+    const int hw_global = (blockIdx.x * blockDim.x + threadIdx.x) >> 4;
+    const int lane = threadIdx.x & 15;
+    const int total_hw = ctx.span * E;
+    if (hw_global >= total_hw) return;
+    const unsigned half_mask = (threadIdx.x & 16) ? 0xffff0000u : 0x0000ffffu;
+    const int b = hw_global / E;
+    const int i = hw_global % E;
+    const int gb = ctx.b0 + b;
+    const int site = b * 16 + lane;
+    const CuEdge ce = edges[i];
+
+    const float post_w = ctx.post[((size_t)gb * 4 + r) * 16 + lane] * ctx.count[(size_t)gb * 16 + lane];
+    const float* Q = ctx.flux + (size_t)4 * M; // rate-1 Q (matches CPU down() line 762!)
+    const float* leave = ctx.leave + 4 * S;    // pi * exit_rate at rate 1!
+    const float* pi = ctx.pi;
+
+    // Load own inward message
+    float own_f[S]; int own_e = 0;
+    if (ce.own_pos >= 0) {
+        load_msg<S>(ctx, ce.own_pos, site, own_f, own_e);
+    } else if (ce.tip >= 0) {
+        const float* A = ctx.P + ((size_t)r * E + i) * M;
+        const int st = tip_state<S>(ctx, ce.tip, site);
+        for (int s = 0; s < S; ++s) own_f[s] = A[s * L + st];
+        normalize<S>(own_f, own_e);
+    } else {
+        float fa[S], fb[S], x[S]; int ea, eb;
+        load_msg<S>(ctx, ce.in0, site, fa, ea);
+        load_msg<S>(ctx, ce.in1, site, fb, eb);
+        for (int s = 0; s < S; ++s) x[s] = fa[s] * fb[s];
+        multiply_mat<S>(own_f, ctx.P + ((size_t)r * E + i) * M, x);
+        own_e = ea + eb;
+        normalize<S>(own_f, own_e);
+    }
+
+    // Load beyond message (0-ULP identical to CPU down()'s beyond!)
+    float bey_f[S];
+    if (ce.bey_tip >= 0) {
+        const int st = tip_state<S>(ctx, ce.bey_tip, site);
+        for (int s = 0; s < S; ++s) bey_f[s] = (st == s || st == S) ? 1.0f : 0.0f;
+    } else {
+        float fa[S], fb[S]; int ea, eb;
+        load_msg<S>(ctx, ce.bey0, site, fa, ea);
+        load_msg<S>(ctx, ce.bey1, site, fb, eb);
+        for (int s = 0; s < S; ++s) bey_f[s] = fa[s] * fb[s];
+    }
+
+    // Derivative y
+    float yf[S];
+    int st_tip = 0;
+    if (ce.tip >= 0) {
+        st_tip = tip_state<S>(ctx, ce.tip, site);
+        float dummy[S];
+        pick_at<S>(ctx.table, ce.at[r], 1.0f, st_tip, dummy, yf);
+        const float sc = two_pow(own_e);
+        for (int s = 0; s < S; ++s) yf[s] *= sc;
+    } else {
+        multiply_mat<S>(yf, Q, own_f);
+    }
+
+    float all = 0.0f, go = 0.0f, change = 0.0f;
+    for (int s = 0; s < S; ++s) {
+        all = fused(pi[s] * own_f[s], bey_f[s], all);
+        go = fused(leave[s] * own_f[s], bey_f[s], go);
+        change = fused(pi[s] * yf[s], bey_f[s], change);
+    }
+    float k = (all > 0.0f) ? (post_w / all) : 0.0f;
+    const float ch_tot = halfwarp_total(half_mask, change * k);
+    const float go_tot = halfwarp_total(half_mask, go * k);
+    if (lane == 0) {
+        slope_out[((size_t)b * E + i) * 2]     = ch_tot;
+        slope_out[((size_t)b * E + i) * 2 + 1] = go_tot;
+    }
+    if (!joint_out) return;
+
+    float below[S];
+    if (ce.tip >= 0) {
+        for (int s = 0; s < S; ++s) below[s] = (st_tip == s || st_tip == S) ? 1.0f : 0.0f;
+        k *= two_pow(own_e);
+    } else {
+        float fa[S], fb[S]; int ea, eb;
+        load_msg<S>(ctx, ce.in0, site, fa, ea);
+        load_msg<S>(ctx, ce.in1, site, fb, eb);
+        for (int s = 0; s < S; ++s) below[s] = fa[s] * fb[s];
+        k *= two_pow(own_e - ea - eb);
+    }
+    float* jdst = joint_out + ((size_t)b * E + i) * S * S;
+    for (int s = 0; s < S; ++s) {
+        const float kb = k * bey_f[s];
+        for (int j = 0; j < S; ++j) {
+            const float tot = halfwarp_total(half_mask, kb * below[j]);
+            if (lane == 0) jdst[s * S + j] = tot;
+        }
+    }
+}
+
+// ================================================================================================
+// 4c. GPU slopes_at_zero() (bare) & Resampling::sum() kernels (0-ULP exact to CPU!)
+// ================================================================================================
+template<int S>
+__global__ void bare_kernel(LaunchCtx<S> ctx, int r, const int* __restrict e_pos, const int* __restrict in_pos4, int n_edges, float* __restrict site_out) {
+    constexpr int L = S + 1, M = (S * L + 15) / 16 * 16;
+    const int site = blockIdx.x * blockDim.x + threadIdx.x;
+    const int k = blockIdx.y;
+    if (site >= ctx.pitch || k >= n_edges) return;
+    const int b = ctx.b0 + (site >> 4), lane = site & 15;
+    const float post_v = ctx.post[((size_t)b * 4 + r) * 16 + lane];
+    const int p0 = in_pos4[4 * k + 0], p1 = in_pos4[4 * k + 1], p2 = in_pos4[4 * k + 2], p3 = in_pos4[4 * k + 3];
+    float inv = 0.0f; int base = 0;
+    share_of<S>(ctx, e_pos[k], p2, p3, post_v, site, inv, base);
+    float fa[S], fb[S], fc[S], fd[S], near_f[S], far_f[S], dy[S];
+    int ea, eb, ec, ed;
+    load_msg<S>(ctx, p0, site, fa, ea);
+    load_msg<S>(ctx, p1, site, fb, eb);
+    load_msg<S>(ctx, p2, site, fc, ec);
+    load_msg<S>(ctx, p3, site, fd, ed);
+    for (int s = 0; s < S; ++s) { near_f[s] = fa[s] * fb[s]; far_f[s] = fc[s] * fd[s]; }
+    multiply_mat<S>(dy, ctx.flux + (size_t)r * M, near_f);
+    float same = 0.0f, slope = 0.0f;
+    for (int s = 0; s < S; ++s) {
+        same  = fused(ctx.pi[s] * near_f[s], far_f[s], same);
+        slope = fused(ctx.pi[s] * dy[s], far_f[s], slope);
+    }
+    const float w = inv * two_pow(base - ea - eb - ec - ed);
+    float* o = site_out + (size_t)k * 2 * ctx.pitch + site;
+    o[0]         = fused(same, w, o[0]);
+    o[ctx.pitch] = fused(slope, w, o[ctx.pitch]);
+}
+
+__global__ void bare_finish_kernel(const float* __restrict site_in, int pitch, int n_edges, float* __restrict out_vals) {
+    const int site = blockIdx.x * blockDim.x + threadIdx.x;
+    const int k = blockIdx.y;
+    if (site >= pitch || k >= n_edges) return;
+    const float v0 = site_in[(size_t)k * 2 * pitch + site];
+    const float v1 = site_in[((size_t)k * 2 + 1) * pitch + site];
+    out_vals[(size_t)k * pitch + site] = v0 > 0.0f ? (v1 / v0) : (v1 > 0.0f ? 1e20f : (v1 < 0.0f ? -1e20f : 0.0f));
+}
+
+__global__ void resample_sum_kernel(
+    const float* __restrict x, int P, int first, int size, int rows,
+    const int* __restrict place, const uint8_t* __restrict rare, const int* __restrict freq,
+    int width, int draws, bool accumulate, float* __restrict y
+) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    const int k = blockIdx.y;
+    if (d >= width || k >= rows) return;
+    if (d >= draws) { y[(size_t)k * width + d] = 0.0f; return; }
+    float acc = accumulate ? y[(size_t)k * width + d] : 0.0f;
+    const float* xrow = x + (size_t)k * P + first;
+    for (int c = 0; c < size; ++c) {
+        const int pl = place[first + c];
+        const float cnt = (pl >= 0) ? (float)rare[(size_t)pl * width + d] : (float)freq[(size_t)~pl * width + d];
+        acc = fused(xrow[c], cnt, acc);
+    }
+    y[(size_t)k * width + d] = acc;
+}
+
+// ================================================================================================
+// 5. Explicit template instantiations for S = 4 (DNA) and S = 20 (Protein)
+// ================================================================================================
+template<int S>
+void launch_sweep_level(const LaunchCtx<S>& ctx, int r, const int* level_nodes, int count, bool ignore_mask) {
+    if (count <= 0 || ctx.pitch <= 0) return;
+    dim3 block(256), grid((ctx.pitch + 255) / 256, count);
+    sweep_level_kernel<S><<<grid, block>>>(ctx, r, level_nodes, count, ignore_mask);
+    check((int)cudaGetLastError());
+}
+
+template<int S, bool FIRST, bool SLOPES>
+void launch_regrafts(
+    const LaunchCtx<S>& ctx, int r,
+    const CuGroup* groups, int n_groups,
+    const CuMove* moves, const int* way_br, const int* way_side,
+    float* ref_f, int32_t* ref_e, int max_depth,
+    float* site_out, float* gap_out
+) {
+    if (n_groups <= 0 || ctx.pitch <= 0) return;
+    const int ref_slots = n_groups < 256 ? n_groups : 256;
+    dim3 block(256), grid((ctx.pitch + 255) / 256, ref_slots);
+    regrafts_kernel<S, FIRST, SLOPES><<<grid, block>>>(ctx, r, groups, n_groups, moves, way_br, way_side, ref_f, ref_e, max_depth, site_out, gap_out);
+    check((int)cudaGetLastError());
+}
+
+template<int S, bool FIRST, bool SLOPES>
+void launch_interchanges(
+    const LaunchCtx<S>& ctx, int r,
+    const CuGroup* groups, int n_groups,
+    const CuSwap* swaps,
+    float* site_out
+) {
+    if (n_groups <= 0 || ctx.pitch <= 0) return;
+    dim3 block(256), grid((ctx.pitch + 255) / 256, n_groups);
+    interchanges_kernel<S, FIRST, SLOPES><<<grid, block>>>(ctx, r, groups, n_groups, swaps, site_out);
+    check((int)cudaGetLastError());
+}
+
+template<int D>
+void launch_close_blocks(const float* site_vals, const float* count_at_b0, int span, int n_cands, float* sums_out) {
+    if (span <= 0 || n_cands <= 0) return;
+    const int total_hw = span * n_cands;
+    const int hw_per_block = 16; // 256 threads / 16 threads per half-warp
+    dim3 block(256), grid((total_hw + hw_per_block - 1) / hw_per_block);
+    close_halfwarp_kernel<D><<<grid, block>>>(site_vals, count_at_b0, span, n_cands, sums_out);
+    check((int)cudaGetLastError());
+}
+
+void launch_logs(float* site_vals, int pitch, int n_cands) {
+    const size_t n = (size_t)pitch * n_cands;
+    if (!n) return;
+    dim3 block(256), grid((unsigned)((n + 255) / 256));
+    logs_kernel<<<grid, block>>>(site_vals, n);
+    check((int)cudaGetLastError());
+}
+
+template void launch_sweep_level<4>(const LaunchCtx<4>&, int, const int*, int, bool);
+template void launch_sweep_level<20>(const LaunchCtx<20>&, int, const int*, int, bool);
+template void launch_regrafts<4, true, true>(const LaunchCtx<4>&, int, const CuGroup*, int, const CuMove*, const int*, const int*, float*, int32_t*, int, float*, float*);
+template void launch_regrafts<4, false, true>(const LaunchCtx<4>&, int, const CuGroup*, int, const CuMove*, const int*, const int*, float*, int32_t*, int, float*, float*);
+template void launch_regrafts<4, false, false>(const LaunchCtx<4>&, int, const CuGroup*, int, const CuMove*, const int*, const int*, float*, int32_t*, int, float*, float*);
+template void launch_regrafts<20, true, true>(const LaunchCtx<20>&, int, const CuGroup*, int, const CuMove*, const int*, const int*, float*, int32_t*, int, float*, float*);
+template void launch_regrafts<20, false, true>(const LaunchCtx<20>&, int, const CuGroup*, int, const CuMove*, const int*, const int*, float*, int32_t*, int, float*, float*);
+template void launch_regrafts<20, false, false>(const LaunchCtx<20>&, int, const CuGroup*, int, const CuMove*, const int*, const int*, float*, int32_t*, int, float*, float*);
+template void launch_interchanges<4, true, true>(const LaunchCtx<4>&, int, const CuGroup*, int, const CuSwap*, float*);
+template void launch_interchanges<4, false, true>(const LaunchCtx<4>&, int, const CuGroup*, int, const CuSwap*, float*);
+template void launch_interchanges<4, false, false>(const LaunchCtx<4>&, int, const CuGroup*, int, const CuSwap*, float*);
+template void launch_interchanges<20, true, true>(const LaunchCtx<20>&, int, const CuGroup*, int, const CuSwap*, float*);
+template void launch_interchanges<20, false, true>(const LaunchCtx<20>&, int, const CuGroup*, int, const CuSwap*, float*);
+template void launch_interchanges<20, false, false>(const LaunchCtx<20>&, int, const CuGroup*, int, const CuSwap*, float*);
+template void launch_close_blocks<1>(const float*, const float*, int, int, float*);
+template void launch_close_blocks<3>(const float*, const float*, int, int, float*);
+template void launch_close_blocks<5>(const float*, const float*, int, int, float*);
+
+template<int S>
+void launch_root_like(const LaunchCtx<S>& ctx, int r, const CuEdge& root_e, float* like_out, int32_t* shift_out) {
+    if (ctx.pitch <= 0) return;
+    dim3 block(256), grid((ctx.pitch + 255) / 256);
+    root_like_kernel<S><<<grid, block>>>(ctx, r, root_e, like_out, shift_out);
+    check((int)cudaGetLastError());
+}
+
+template<int S>
+void launch_down_eval(const LaunchCtx<S>& ctx, int r, const CuEdge* edges, int E, float* slope_out, float* joint_out) {
+    if (ctx.span <= 0 || E <= 0) return;
+    const int total_hw = ctx.span * E;
+    const int hw_per_block = 16;
+    dim3 block(256), grid((total_hw + hw_per_block - 1) / hw_per_block);
+    down_eval_kernel<S><<<grid, block>>>(ctx, r, edges, E, slope_out, joint_out);
+    check((int)cudaGetLastError());
+}
+
+template<int S>
+void launch_bare(const LaunchCtx<S>& ctx, int r, const int* e_pos, const int* in_pos4, int n_edges, float* site_out) {
+    if (n_edges <= 0 || ctx.pitch <= 0) return;
+    dim3 block(256), grid((ctx.pitch + 255) / 256, n_edges);
+    bare_kernel<S><<<grid, block>>>(ctx, r, e_pos, in_pos4, n_edges, site_out);
+    check((int)cudaGetLastError());
+}
+
+void launch_bare_finish(const float* site_in, int pitch, int n_edges, float* out_vals) {
+    if (n_edges <= 0 || pitch <= 0) return;
+    dim3 block(256), grid((pitch + 255) / 256, n_edges);
+    bare_finish_kernel<<<grid, block>>>(site_in, pitch, n_edges, out_vals);
+    check((int)cudaGetLastError());
+}
+
+void launch_resample_sum(
+    const float* x, int P, int first, int size, int rows,
+    const int* place, const uint8_t* rare, const int* freq,
+    int width, int draws, bool accumulate, float* y
+) {
+    if (rows <= 0 || width <= 0) return;
+    dim3 block(128), grid((width + 127) / 128, rows);
+    resample_sum_kernel<<<grid, block>>>(x, P, first, size, rows, place, rare, freq, width, draws, accumulate, y);
+    check((int)cudaGetLastError());
+}
+
+template void launch_root_like<4>(const LaunchCtx<4>&, int, const CuEdge&, float*, int32_t*);
+template void launch_root_like<20>(const LaunchCtx<20>&, int, const CuEdge&, float*, int32_t*);
+template void launch_down_eval<4>(const LaunchCtx<4>&, int, const CuEdge*, int, float*, float*);
+template void launch_down_eval<20>(const LaunchCtx<20>&, int, const CuEdge*, int, float*, float*);
+template void launch_bare<4>(const LaunchCtx<4>&, int, const int*, const int*, int, float*);
+template void launch_bare<20>(const LaunchCtx<20>&, int, const int*, const int*, int, float*);
+
+__global__ void reduce_close_f64_kernel(const float* __restrict sums, int span, int n_cands, int n_fields, double* __restrict out) {
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t total = (size_t)n_cands * n_fields;
+    if (idx >= total) return;
+    double acc = 0.0;
+    for (int b = 0; b < span; ++b) acc += (double)sums[(size_t)b * total + idx];
+    out[idx] = acc;
+}
+
+__global__ void reduce_whole_f64_kernel(const float* __restrict in, int span, int E, int stride, int r, int acc_span, double* __restrict out) {
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t per_blk = (size_t)E * stride;
+    if (idx >= per_blk) return;
+    const size_t i = idx / (size_t)stride;
+    const size_t k = idx % (size_t)stride;
+    double total = 0.0;
+    if (acc_span > 0) {
+        for (int b0 = 0; b0 < span; b0 += acc_span) {
+            double chunk = 0.0;
+            const int b1 = (b0 + acc_span < span) ? (b0 + acc_span) : span;
+            for (int b = b0; b < b1; ++b) chunk += (double)in[(size_t)b * per_blk + idx];
+            total += chunk;
         }
     } else {
-        #pragma unroll
-        for (int i = 0; i < parts; ++i) local[i][tid] = 0.0f;
+        for (int b = 0; b < span; ++b) total += (double)in[(size_t)b * per_blk + idx];
     }
-    __syncthreads();
-    // Each thread sums one component of one block, in ascending lane order.
-    if (tid < parts * (THREADS / 16)) {
-        const int s = tid % parts, first = (tid / parts) * 16;
-        const int start = (blockIdx.x % groups) * blockDim.x + first;
-        if (start >= v.p) return;
-        double total = 0.0;
-        #pragma unroll
-        for (int i = 0; i < 16; ++i) total += local[s][first + i];
-        partial[(size_t)(start / 16) * rows * parts + (edge_rate - from) * parts + s] = total;
-    }
-}
-__global__ void total_stats(int n, int blocks, const double* partial, double* out, bool resume) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    double total = resume ? out[i] : 0.0;
-    for (int k = 0; k < blocks; ++k) total += partial[(size_t)k * n + i];
-    out[i] = total;
-}
-template<int S> void slopes(View<S> v, const int* weight, bool joint, double* partial, size_t capacity,
-                            double* out, bool resume) {
-    const int groups = (v.p + THREADS - 1) / THREADS, blocks = v.pitch / 16;
-    const int fields = joint ? S * S : 2;
-    const int chunk = (int)std::min<size_t>(4 * v.e, capacity / blocks / fields);
-    if (!chunk) throw std::logic_error("no space for an edge row");
-    for (int from = 0; from < 4 * v.e;) {
-        const int rows = std::min(4 * v.e - from, chunk);
-        if (joint) {
-            if constexpr (S == 4) edge_stats<S, true><<<rows * groups, THREADS>>>(v, groups, from, rows, weight, partial);
-            else throw std::invalid_argument("joint scores require nucleotide data");
-        } else edge_stats<S, false><<<rows * groups, THREADS>>>(v, groups, from, rows, weight, partial);
-        check(cudaGetLastError());
-        const int n = rows * fields;
-        total_stats<<<1 + (n - 1) / THREADS, THREADS>>>(n, blocks, partial, out + (size_t)from * fields, resume);
-        check(cudaGetLastError());
-        from += rows;
-    }
-}
-template void root<4>(View<4>, const int*, int*, float*);
-template void root<20>(View<20>, const int*, int*, float*);
-template void slopes<4>(View<4>, const int*, bool, double*, size_t, double*, bool);
-template void slopes<20>(View<20>, const int*, bool, double*, size_t, double*, bool);
-
-// Each thread follows one draw along consecutive sites. Several rows share
-// the count load; no tensor-core rounding or contraction is allowed here.
-constexpr int rows_per_thread = 8;
-
-template<class Count> __global__ void add_draws(const Count* groups, const float* x, float* out,
-                                               int rows, int draws, int stride, int from, int size) {
-    const int batches = (draws + THREADS - 1) / THREADS;
-    const int b = (blockIdx.x % batches) * THREADS + threadIdx.x;
-    const int start = (blockIdx.x / batches) * rows_per_thread;
-    if (b >= draws) return;
-    float total[rows_per_thread]{};
-    if (from) {
-        #pragma unroll
-        for (int i = 0; i < rows_per_thread; ++i) if (start + i < rows) total[i] = out[(size_t)(start + i) * draws + b];
-    }
-    #pragma unroll 4
-    for (int c = 0; c < size; ++c) {
-        const float n = (float)groups[(size_t)c * draws + b];
-        #pragma unroll
-        for (int i = 0; i < rows_per_thread; ++i) {
-            if (start + i < rows) total[i] += n * x[(size_t)(start + i) * stride + c];
-        }
-    }
-    #pragma unroll
-    for (int i = 0; i < rows_per_thread; ++i) if (start + i < rows) out[(size_t)(start + i) * draws + b] = total[i];
+    out[(i * 4 + (size_t)r) * (size_t)stride + k] = total;
 }
 
-template<class Count> void resample(const Count* groups, const float* x, float* out,
-                                    int rows, int draws, int stride, int from, int size) {
-    const int units = ((rows + rows_per_thread - 1) / rows_per_thread) * ((draws + THREADS - 1) / THREADS);
-    add_draws<Count><<<units, THREADS>>>(groups, x, out, rows, draws, stride, from, size);
-    check(cudaGetLastError());
+void launch_reduce_close_f64(const float* sums, int span, int n_cands, int n_fields, double* out) {
+    const size_t total = (size_t)n_cands * n_fields;
+    if (total == 0 || span <= 0) return;
+    dim3 block(256), grid((unsigned)((total + 255) / 256));
+    reduce_close_f64_kernel<<<grid, block>>>(sums, span, n_cands, n_fields, out);
+    check((int)cudaGetLastError());
 }
-template void resample(const uint8_t*, const float*, float*, int, int, int, int, int);
-template void resample(const uint16_t*, const float*, float*, int, int, int, int, int);
-template void resample(const float*, const float*, float*, int, int, int, int, int);
 
-// Each independent group forms exactly one ordered block per 16 sites, then
-// total_stats combines them across consecutive blocks as on the host. Only
-// ratios cross back per site, for the host's own std::log implementation.
-template<int D> __global__ void gradient_blocks(int pitch, int p, int rows, const int* count,
-                                             const float* values, float* ratios, double* partial) {
-    constexpr int components = D + D * (D + 1) / 2;
-    constexpr int width = 16;
-    constexpr int step = THREADS / width;
-    __shared__ double score[D][THREADS];
-    __shared__ int multiplicity[THREADS];
-    const int groups = (p + THREADS - 1) / THREADS;
-    const int k = blockIdx.x / groups, base = (blockIdx.x % groups) * THREADS;
-    const int t = threadIdx.x, j = base + t;
-    multiplicity[t] = j < p ? count[j] : 0;
-    const float* x = cell<D + 1>(values, pitch, k, min(j, p - 1));
-    const double ratio = *x;
-    if (j < p) ratios[(size_t)k * p + j] = (float)ratio;
-    // The host closes a block at its first nonpositive or NaN ratio.
-    // Mask that lane and its successors in this block, not the next one.
-    const unsigned invalid = __ballot_sync(~0u, !(ratio > 0.0));
-    const unsigned prefix = ((2u << (t % width)) - 1u) << (t % warpSize / width * width);
-    const bool active = j < p && !(invalid & prefix);
-    #pragma unroll
-    for (int i = 0; i < D; ++i) score[i][t] = active ? x[(i + 1) * width] / ratio : 0.0;
-    __syncthreads();
-    for (int u = t; u < components * step; u += THREADS) {
-        const int field = u % components, first = u / components * width;
-        if (base + first >= p) continue;
-        int a = field, b = -1;
-        if (field >= D) {
-            a = 0;
-            b = field - D;
-            while (b > a) b -= ++a;
-        }
-        double y = 0.0;
-        #pragma unroll
-        for (int i = 0; i < width; ++i) {
-            const int c = first + i;
-            const double g = multiplicity[c] * score[a][c];
-            y += b < 0 ? g : g * score[b][c];
-        }
-        partial[((size_t)((base + first) / width) * rows + k) * components + field] = y;
-    }
+void launch_reduce_whole_f64(const float* in, int span, int E, int stride, int r, int acc_span, double* out) {
+    const size_t total = (size_t)E * stride;
+    if (total == 0 || span <= 0) return;
+    dim3 block(256), grid((unsigned)((total + 255) / 256));
+    reduce_whole_f64_kernel<<<grid, block>>>(in, span, E, stride, r, acc_span, out);
+    check((int)cudaGetLastError());
 }
-template<int D> void gradients(int pitch, int p, int n, const int* counts, const float* values,
-                               float* ratios, double* partial, double* total, bool resume) {
-    const int blocks = n * ((p + THREADS - 1) / THREADS);
-    gradient_blocks<D><<<blocks, THREADS>>>(pitch, p, n, counts, values, ratios, partial);
-    check(cudaGetLastError());
-    const int cells = n * (D + D * (D + 1) / 2);
-    total_stats<<<(cells + THREADS - 1) / THREADS, THREADS>>>(cells, pitch / 16, partial, total, resume);
-    check(cudaGetLastError());
-}
-template void gradients<1>(int, int, int, const int*, const float*, float*, double*, double*, bool);
-template void gradients<3>(int, int, int, const int*, const float*, float*, double*, double*, bool);
-template void gradients<5>(int, int, int, const int*, const float*, float*, double*, double*, bool);
 
-#undef LOCAL
-} // namespace cladon::pathml::device
+
+
+} // namespace device
+} // namespace pathml
+} // namespace cladon

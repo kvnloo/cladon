@@ -10,12 +10,13 @@
 // change, or next to a move that had to wait, are looked at anew, and remembered ones once the tree has gained more than they fell short
 // by; a climb ends when a full round at fitted branch lengths finds nothing.
 // Branches without length: the data leave three arrangements equally likely; the most probable one is taken, given the shape of the rest.
-// Local optima: moves that would win on resampled sites disturb the tree where the data leave it open; after climbing back, the better
+// Local optima: moves with positive expected opportunity disturb the tree where the data leave it open; after climbing back, the better
 // version of every part that differs is kept.
 //
 // One proportion decides when something is not worth doing yet: a step that would change the value it refines by less than a tenth.
 // =================================================================================================
 #include "cladon_branch_support.hpp"
+#include "cladon_parsimony.hpp"
 #include "cladon_tree_fusion.hpp"
 
 namespace cladon {
@@ -78,113 +79,6 @@ vector<int> compatible(const Graph& g, const Tree& t, const vector<Move>& moves,
 }
 
 // -------------------------------------------------------------------------------------------------
-// Bit-parallel parsimony kernels
-// -------------------------------------------------------------------------------------------------
-template<int S> struct ParsimonyKernels {
-    using Word = typename Fitch<S>::Word;
-    using Classes = vector<array<uint64_t, RATES>>;           // sites of every rate class
-    struct Hit { int z, from; int gain[RATES], diff[RATES]; };  // changes saved on edge z, and sites whose cost differs, by class; the edge before z
-    struct Arena {
-        struct Item { int y, level; const Word* above; };
-        vector<Item> stack;
-        vector<vector<Word>> level;                           // state sets of everything outside the current subtree, by depth
-        vector<uint64_t> home;                                // sites without a change on the moved branch today
-        Word* at(int k, int width) { while ((int)level.size() <= k) level.emplace_back(width); return level[k].data(); }
-    };
-
-    // What regrafting subtree d can gain at best on any edge of some part of the tree: sites that may be saved and sites that must be lost,
-    // by class.
-    struct Bound { int saved[RATES], lost[RATES]; };
-
-    // Calls emit for every edge outside subtree d, except in parts of the tree that skip(y, bound) turns down: the edges behind y. bound()
-    // is computed on demand. It holds because the state set of an edge has only states from the near side of the part or from the taxa in it.
-    template<class Skip, class Emit>
-    CLADON_INLINE void scan_impl(const Fitch<S>& f, const Classes& site, int classes, int d, Arena& mem, Skip& skip, Emit& emit) {
-        const Graph& g = f.g;
-        const auto [a, b] = g.child[d ^ 1];
-        const Word *x = f.msg[d], *here = f.msg[d ^ 1];
-        const int W = f.width;
-        mem.home.assign(W, 0);
-        for (int k = 0; k < W; ++k) for (int s = 0; s < S; ++s) mem.home[k] |= x[k][s] & here[k][s];
-        mem.stack.clear();
-        // Both sides of the junction, depth first. An item is an edge to look behind, with the state sets of everything on its near
-        // side. One child is finished with its whole subtree before the other starts, so each needs one buffer per depth.
-        for (int side = 0; side < 2; ++side) mem.stack.push_back({side ? a : b, 0, f.msg[side ? b : a]});
-        while (!mem.stack.empty()) {
-            const auto [y, depth, above] = mem.stack.back();
-            mem.stack.pop_back();
-            if (g.src[y] < g.n) continue;
-            const Word* inside = &f.found[(size_t)y * W];
-            const auto bound = [&]() __attribute__((always_inline)) {
-                Bound most{};
-                for (int k = 0; k < W; ++k) {
-                    uint64_t reach = 0;
-                    for (int s = 0; s < S; ++s) reach |= x[k][s] & (above[k][s] | inside[k][s]);
-                    const uint64_t saved = reach & ~mem.home[k], lost = mem.home[k] & ~reach;
-                    for (int r = 0; r < classes; ++r) { most.saved[r] += std::popcount(saved & site[k][r]); most.lost[r] += std::popcount(lost & site[k][r]); }
-                }
-                return most;
-            };
-            if (skip(y, bound)) continue;
-            const auto in = g.child[y];
-            for (int i = 0; i < 2; ++i) {
-                const int z = in[i];
-                const Word *next = f.msg[in[1 - i]], *behind = f.msg[z];
-                Word* out = mem.at(2 * depth + i, W);
-                Hit h{z, y, {}, {}};
-                for (int k = 0; k < W; ++k) {
-                    uint64_t both = 0;
-                    for (int s = 0; s < S; ++s) both |= above[k][s] & next[k][s];
-                    uint64_t ok = 0, match = 0, broad = 0;
-                    for (int s = 0; s < S; ++s) {
-                        const uint64_t p = above[k][s], q = next[k][s], v = (p & q) | ((p | q) & ~both), w = behind[k][s], u = x[k][s];
-                        out[k][s] = v;
-                        ok |= v & w;
-                        match |= u & v & w;
-                        broad |= u & (v | w);
-                    }
-                    const uint64_t now = match | (~ok & broad), changed = now ^ mem.home[k];
-                    if (!changed) continue;
-                    for (int r = 0; r < classes; ++r) {
-                        const uint64_t c = changed & site[k][r];
-                        const int m = std::popcount(c);
-                        h.diff[r] += m;
-                        h.gain[r] += 2 * std::popcount(now & c) - m;
-                    }
-                }
-                emit(h);
-                if (g.src[z] >= g.n) mem.stack.push_back({z, depth + 1, out});
-            }
-        }
-    }
-    template<class Skip, class Emit> CLADON_WIDE void scan_wide(const Fitch<S>& f, const Classes& site, int classes, int d, Arena& mem, Skip& skip, Emit& emit) { scan_impl(f, site, classes, d, mem, skip, emit); }
-    template<class Skip, class Emit> static void scan(const Fitch<S>& f, const Classes& site, int classes, int d, Arena& mem, Skip&& skip, Emit&& emit) {
-        if (wide_cpu()) scan_wide(f, site, classes, d, mem, skip, emit); else scan_impl(f, site, classes, d, mem, skip, emit);
-    }
-
-    // Edge in [from, to) that x costs least on; ties go to the lower number.
-    struct Place { int cost, edge; };
-    CLADON_INLINE Place cheapest_impl(const Word* mid, const Word* x, int from, int to, int width) {
-        Place best{std::numeric_limits<int>::max(), from};
-        for (int e = from; e < to; ++e) {
-            int cost = 0;
-            for (int k = 0; k < width; ++k) {
-                const Word& m = mid[(size_t)e * width + k];
-                uint64_t ok = 0;
-                for (int s = 0; s < S; ++s) ok |= m[s] & x[k][s];
-                cost += std::popcount(~ok);
-            }
-            if (cost < best.cost) best = {cost, e};
-        }
-        return best;
-    }
-    CLADON_WIDE Place cheapest_wide(const Word* mid, const Word* x, int from, int to, int width) { return cheapest_impl(mid, x, from, to, width); }
-    static Place cheapest(const Word* mid, const Word* x, int from, int to, int width) {
-        return wide_cpu() ? cheapest_wide(mid, x, from, to, width) : cheapest_impl(mid, x, from, to, width);
-    }
-};
-
-// -------------------------------------------------------------------------------------------------
 // Search
 // -------------------------------------------------------------------------------------------------
 // What a round looks at: rearrangements next to a change; remembered ones that may have become worthwhile; all there are.
@@ -193,31 +87,34 @@ enum class Scope { CHANGES, DUE, ALL };
 template<int S> struct TreeSearch {
     using Kernels = ParsimonyKernels<S>;
     using Word = typename Fitch<S>::Word;
-    using Pass = typename RatioEngine<S>::Pass;
+    using Pass = typename TreeEngine<S>::Pass;
     const Data<S>& data;
     Fitch<S> fitch;
-    RatioEngine<S> engine;
+    TreeEngine<S> engine;
     vector<uint8_t> warm;          // vertices next to a change or a waiting move
     int interchanges = 0, regrafts = 0;
 
-    template<int D> struct Item {
-        array<double, D> t{}, best{};                  // lengths to try next; the best yet
-        double gain = -INFINITY, seen = NAN;           // what the best ones gain; log likelihood of the tree at that time (NaN: not looked at)
+    template<int D> struct Fit {
+        array<float, D> best{};                        // the best lengths yet
+        float gain = -INFINITY;                        // what they gain
+        double seen = NAN;                             // log likelihood of the tree at that time (NaN: not looked at)
     };
     struct Offer {                                     // a place that a subtree might move to
         int z;
-        array<double, RATES + 1> key;                  // changes saved in the nested sets of slowest classes, optimistic total
-        Item<3> fit;                                   // the moved branch, the near and the far part of the target
+        array<int, RATES> saved;                       // changes saved in the nested sets of slowest classes
+        float hope;                                    // optimistic forecast of the gain
+        Fit<3> fit;                                    // the moved branch, the near and the far part of the target
     };
     struct Memory {                                    // kept from round to round
-        vector<vector<Offer>> offers;                  // the best places for every subtree
-        vector<Item<1>> gap;                           // the edge that closes the gap which a subtree would leave
-        vector<array<Item<5>, 2>> swaps;               // the interchanges around every edge
+        vector<int> first;                             // of every subtree among the offers
+        Array<Offer> offers;                           // the best places for every subtree
+        vector<Fit<1>> gap;                            // the edge that closes the gap which a subtree would leave
+        vector<array<Fit<5>, 2>> swaps;                // the interchanges around every edge
     } known;
 
     explicit TreeSearch(const Data<S>& d) : data(d), fitch(d), engine(d), warm(2 * d.n - 2, 1) {
         const int E = 2 * d.n - 3;
-        known.offers.resize(2 * E);
+        known.first.assign(2 * E + 1, 0);
         known.gap.resize(2 * E);
         known.swaps.resize(E);
     }
@@ -232,7 +129,7 @@ template<int S> struct TreeSearch {
         for (const Move& q : moves) mark(g, q);
     }
     // Only subtrees with a change on their branch can gain by moving.
-    bool movable(const Graph& g, int d) const { return g.src[d ^ 1] >= g.n && Fitch<S>::disjoint(fitch.msg[d], fitch.msg[d ^ 1], fitch.width) > 0; }
+    bool movable(const Graph& g, int d) const { return g.src[d ^ 1] >= g.n && Fitch<S>::conflicts(fitch.msg[d], fitch.msg[d ^ 1], fitch.width) > 0; }
 
     // ---------------------------------------------------------------------------------------------
     // Start tree
@@ -242,22 +139,17 @@ template<int S> struct TreeSearch {
     Tree grow() const {
         const int n = data.n, E = 2 * n - 3, width = fitch.width;
         const size_t bytes = (size_t)width * sizeof(Word);
-        auto leaf = [&](int u) { return fitch.leaves.data() + (size_t)u * width; };
+        auto leaf = [&](int u) { return fitch.leaves.get() + (size_t)u * width; };
         vector<int> observed(n, 0), order(n), src(2 * E);
-        for (int u = 0; u < n; ++u)
-            for (int k = 0; k < width; ++k) {
-                uint64_t missing = ~uint64_t(0);
-                for (int s = 0; s < S; ++s) missing &= leaf(u)[k][s];
-                observed[u] += std::popcount(~missing);
-            }
+        for (int u = 0; u < n; ++u) for (int k = 0; k < width; ++k) observed[u] += Fitch<S>::Sets::observed(leaf(u)[k]);
         std::iota(order.begin(), order.end(), 0);
         std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return observed[a] > observed[b]; });
 
-        vector<Word> set((size_t)2 * E * width), mid((size_t)E * width), fresh(width);
+        AlignedArray<Word> set((size_t)2 * E * width), mid((size_t)E * width), fresh(width);
         vector<array<int, 3>> leaving(2 * n - 2, {-1, -1, -1});
-        auto at = [&](int d) { return set.data() + (size_t)d * width; };
+        auto at = [&](int d) { return set.get() + (size_t)d * width; };
         auto join = [&](int out, int x, int y) { Fitch<S>::merge(at(out), at(x), at(y), width); };
-        auto combine = [&](int e) { Fitch<S>::merge(mid.data() + (size_t)e * width, at(2 * e), at(2 * e + 1), width); };
+        auto combine = [&](int e) { Fitch<S>::merge(mid.get() + (size_t)e * width, at(2 * e), at(2 * e + 1), width); };
         for (int k = 0; k < 3; ++k) {
             src[2 * k] = order[k]; src[2 * k + 1] = n;
             leaving[order[k]][0] = 2 * k; leaving[n][k] = 2 * k + 1;
@@ -269,12 +161,12 @@ template<int S> struct TreeSearch {
         for (int i = 3; i < n; ++i) {
             const int x = order[i], count = 2 * i - 3, c = n + i - 2;
             typename Kernels::Place best{std::numeric_limits<int>::max(), 0};
-            #pragma omp parallel if ((size_t)count * width * S > 65536)
+            #pragma omp parallel if ((size_t)count * width * S > 32768)
             {
                 typename Kernels::Place own{std::numeric_limits<int>::max(), 0};
                 #pragma omp for schedule(static) nowait
                 for (int part = 0; part < count; part += 256) {
-                    const auto p = Kernels::cheapest(mid.data(), leaf(x), part, std::min(count, part + 256), width);
+                    const auto p = Kernels::cheapest(mid.get(), leaf(x), part, std::min(count, part + 256), width);
                     if (p.cost < own.cost) own = p;
                 }
                 #pragma omp critical
@@ -301,9 +193,9 @@ template<int S> struct TreeSearch {
                 int out[2], k = 0;
                 for (int q : leaving[end]) if (q != (d ^ 1)) out[k++] = q;
                 for (int j = 0; j < 2; ++j) {
-                    Fitch<S>::merge(fresh.data(), at(d), at(out[1 - j] ^ 1), width);
-                    if (std::memcmp(fresh.data(), at(out[j]), bytes) == 0) continue;
-                    std::memcpy(at(out[j]), fresh.data(), bytes);
+                    Fitch<S>::merge(fresh.get(), at(d), at(out[1 - j] ^ 1), width);
+                    if (std::memcmp(fresh.get(), at(out[j]), bytes) == 0) continue;
+                    std::memcpy(at(out[j]), fresh.get(), bytes);
                     combine(out[j] / 2);
                     todo.push_back(out[j]);
                 }
@@ -321,8 +213,8 @@ template<int S> struct TreeSearch {
     // Subtree moves while the parsimony length falls: full round, then only next to changes, until a full round finds nothing.
     void shorten(Tree& t) {
         struct Best { int d = -1, z = -1, gain = 0; };
-        const typename Kernels::Classes one(fitch.width, array<uint64_t, RATES>{~uint64_t(0)});
-        int length = fitch.refresh(t);
+        fitch.refresh(t);
+        int length = fitch.length();
         bool everywhere = true;
         while (true) {
             const Graph g = fitch.g;
@@ -335,7 +227,7 @@ template<int S> struct TreeSearch {
                 for (int d = 0; d < 2 * g.E; ++d) {
                     if ((!everywhere && !near(g, d)) || !movable(g, d)) continue;
                     auto hopeless = [&](int, auto&& bound) { const auto b = bound(); return b.saved[0] - b.lost[0] < std::max(1, best[d].gain); };
-                    Kernels::scan(fitch, one, 1, d, mem, hopeless, [&](const typename Kernels::Hit& h) {
+                    Kernels::scan(fitch, d, mem, hopeless, [&](const typename Kernels::Hit& h) {
                         if (h.gain[0] > best[d].gain || (h.gain[0] == best[d].gain && h.gain[0] > 0 && h.z < best[d].z)) best[d] = {d, h.z, h.gain[0]};
                     });
                 }
@@ -350,7 +242,8 @@ template<int S> struct TreeSearch {
                 Tree u = t;
                 for (int i = 0; i < n; ++i) apply(best[take[i]], u);
                 u.rebuild_adj();
-                const int now = fitch.refresh(u);
+                fitch.refresh(u);
+                const int now = fitch.length();
                 if (now < length) { length = now; t = std::move(u); shorter = true; }
             }
             if (!shorter) { fitch.refresh(t); if (everywhere) return; }
@@ -417,11 +310,11 @@ template<int S> struct TreeSearch {
         struct Ceiling {
             int prefix[RATES];
             double score;
-            bool below(const vector<Offer>& front) const {
+            bool below(const Array<Offer>& front) const {
                 if (score < 0.0 && *std::max_element(prefix, prefix + RATES) <= 0) return true;
-                for (const auto& v : front) if (score < v.key[RATES]) {
+                for (const auto& v : front) if (static_cast<float>(score) < v.hope) {
                     bool dominates = true;
-                    for (int i = 0; i < RATES; ++i) dominates &= prefix[i] <= v.key[i];
+                    for (int i = 0; i < RATES; ++i) dominates &= prefix[i] <= v.saved[i];
                     if (dominates) return true;
                 }
                 return false;
@@ -463,20 +356,14 @@ template<int S> struct TreeSearch {
         const auto [a, b] = fitch.g.child[d ^ 1];
         return {m, t.edges[d / 2].length, 2 * (fitch.taxa[a] + fitch.taxa[b]) - 3};
     }
-    typename Kernels::Classes classes_of_sites() const {
-        typename Kernels::Classes site(fitch.width, array<uint64_t, RATES>{});
-        for (int j = 0; j < fitch.used; ++j) site[j / 64][engine.modal[fitch.sites[j]]] |= uint64_t(1) << (j % 64);
-        return site;
-    }
-
     // Brings the remembered places up to date. For every subtree they are the Pareto front, over all places on offer, of the changes saved in
     // the nested sets of slowest classes and of an optimistic total: the forecast plus sqrt(2 log m) standard errors, the expected maximum
     // of the noise over the m places. Next to a change means that the subtree or the place is.
     void nominate(const Tree& t, const Model<S>& m, Scope scope) {
+        fitch.arrange(engine.modal.data());
         fitch.refresh(t);
         fitch.survey();
         const Graph& g = fitch.g;
-        const auto site = classes_of_sites();
         vector<uint8_t> touched(2 * g.E, 0);                                 // is there a change behind this edge?
         for (int d : g.order) if (g.src[d] >= g.n) for (int c : g.child[d]) touched[d] |= touched[c] || near(g, c);
         for (int e = 0; e < g.E; ++e) {
@@ -484,93 +371,130 @@ template<int S> struct TreeSearch {
             const auto a = g.child[2 * e], b = g.child[2 * e + 1];
             if (near(g, 2 * e) || near(g, a[0]) || near(g, a[1]) || near(g, b[0]) || near(g, b[1])) known.swaps[e] = {};
         }
+        const vector<int> first = std::move(known.first);
+        const Array<Offer> before = std::move(known.offers);
+        vector<Array<Offer>> own(workers());
+        vector<array<int, 3>> where(2 * g.E);                                // whose list, from, how many
         #pragma omp parallel
         {
             typename Kernels::Arena mem;
-            vector<Offer> before;
+            Array<Offer> best;
+            auto& mine = own[worker()];
             #pragma omp for schedule(dynamic, 1)
             for (int d = 0; d < 2 * g.E; ++d) {
-                auto& best = known.offers[d];
                 const bool all = scope == Scope::ALL || near(g, d);
-                before.clear();
-                if (near(g, d)) { best.clear(); known.gap[d] = {}; }
-                else if (all) before.swap(best);
-                else std::erase_if(best, [&](const Offer& x) { return near(g, x.z); });
-                if (!movable(g, d)) continue;
-                const Forecast f = forecast(t, m, d);
-                auto skip = [&](int y, auto&& bound) {
-                    if (!all && !touched[y]) return true;
-                    const auto b = bound();
-                    return f.hopeless(b) || f.ceiling(b, f.most, data.m).below(best);
-                };
-                Kernels::scan(fitch, site, RATES, d, mem, skip, [&](const typename Kernels::Hit& h) {
-                    if (!all && !near(g, h.z)) return;
-                    array<double, RATES + 1> key;
-                    int saved = 0;
-                    for (int r = 0; r < RATES; ++r) key[r] = saved += h.gain[r];
-                    const double sum = f.gain(h.gain);
-                    key[RATES] = sum + f.most * std::sqrt(std::max(0.0, f.square(h.diff) - sum * sum / data.m));
-                    bool keep = *std::max_element(key.begin(), key.end()) > 0.0;                // staying where it is scores 0
-                    for (size_t i = 0; keep && i < best.size();) {
-                        bool better = false, worse = false;
-                        for (int j = 0; j <= RATES; ++j) { better |= key[j] > best[i].key[j]; worse |= key[j] < best[i].key[j]; }
-                        if (!better && (worse || best[i].z < h.z)) keep = false;
-                        else if (worse) ++i;
-                        else { best[i] = best.back(); best.pop_back(); }
-                    }
-                    if (keep) best.push_back({h.z, key, {}});
-                });
-                for (Offer& y : best) for (const Offer& x : before) if (x.z == y.z) y.fit = x.fit;
+                const auto from = before.begin() + first[d], to = before.begin() + first[d + 1];
+                best.clear();
+                if (near(g, d)) known.gap[d] = {};
+                else if (!all) std::copy_if(from, to, std::back_inserter(best), [&](const Offer& x) { return !near(g, x.z); });
+                if (movable(g, d)) {
+                    const Forecast f = forecast(t, m, d);
+                    auto skip = [&](int y, auto&& bound) {
+                        if (!all && !touched[y]) return true;
+                        const auto b = bound();
+                        return f.hopeless(b) || f.ceiling(b, f.most, data.m).below(best);
+                    };
+                    Kernels::scan(fitch, d, mem, skip, [&](const typename Kernels::Hit& h) {
+                        if (!all && !near(g, h.z)) return;
+                        Offer x{h.z, {}, 0.0f, {}};
+                        int saved = 0;
+                        for (int r = 0; r < RATES; ++r) x.saved[r] = saved += h.gain[r];
+                        const double sum = f.gain(h.gain);
+                        x.hope = (float)(sum + f.most * std::sqrt(std::max(0.0, f.square(h.diff) - sum * sum / data.m)));
+                        bool keep = x.hope > 0.0f || *std::max_element(x.saved.begin(), x.saved.end()) > 0;      // staying where it is scores 0
+                        for (size_t i = 0; keep && i < best.size();) {
+                            bool better = x.hope > best[i].hope, worse = x.hope < best[i].hope;
+                            for (int j = 0; j < RATES; ++j) { better |= x.saved[j] > best[i].saved[j]; worse |= x.saved[j] < best[i].saved[j]; }
+                            if (!better && (worse || best[i].z < h.z)) keep = false;
+                            else if (worse) ++i;
+                            else { best[i] = best.back(); best.pop_back(); }
+                        }
+                        if (keep) best.push_back(x);
+                    });
+                    if (all && !near(g, d)) for (Offer& y : best) for (auto x = from; x != to; ++x) if (x->z == y.z) y.fit = x->fit;
+                }
+                where[d] = {worker(), (int)mine.size(), (int)best.size()};
+                mine.insert(mine.end(), best.begin(), best.end());
             }
         }
+        known.first.assign(2 * g.E + 1, 0);
+        for (int d = 0; d < 2 * g.E; ++d) known.first[d + 1] = known.first[d] + where[d][2];
+        known.offers.resize(known.first.back());
+        for (int d = 0; d < 2 * g.E; ++d) std::copy_n(own[where[d][0]].begin() + where[d][1], where[d][2], known.offers.begin() + known.first[d]);
     }
 
-    // For every subtree, keep rival places whose forecast deficit is within the derived resample-extremum
-    // bound sqrt(2 ln DRAWS) (~3.745 SEs for 1,112 draws — places capable of winning at least one resample),
-    // ordered by deficit and bounded by a per-subtree O(N) memory/work safety cap (64 by default).
-    static constexpr size_t MAX_PLACES = 64;
+    // A rival's forecast deficit z is in bootstrap standard errors. Give it the
+    // one-sided normal likelihood ratio exp(-max(0,z)^2/2) against no deficit,
+    // with weight one at home. For the normalized weights p the effective
+    // number of positions is the squared sum of their amplitudes sqrt(p):
+    // the size of a uniform choice with the same Renyi entropy of order 1/2.
+    // Retain the ordered prefix until its typical bin is narrower than the
+    // resolution of a binary split probability. Unlike a rank cutoff, this
+    // preserves more alternatives when a few concentrated modes dominate.
+    struct Frontier {
+        using Place = std::pair<double, int>;       // deficit, directed edge
+        vector<Place> pool;
+        const double resolution = 0.5 / std::sqrt((double)DRAWS);
+        double cut = 0.0;
+
+        static double amplitude(double z) { return z <= 0.0 ? 1.0 : std::exp(-0.25 * z * z); }
+        void clear(double z) { pool.clear(); cut = z; }
+        void offer(double z, int edge) {
+            if (z > cut) return;
+            pool.emplace_back(z, edge);
+            std::push_heap(pool.begin(), pool.end());
+            // Including home, k amplitudes in [a,1] have effective size at
+            // least 4ak/(1+a)^2 (Kantorovich). If the prefix already fails
+            // this bound, even unseen better placements cannot rescue it.
+            // Eligibility z <= sqrt(2 log B) implies a >= 1/sqrt(B), so the
+            // work set per subtree stays bounded independent of tree size.
+            while (!pool.empty()) {
+                const double a = amplitude(pool.front().first);
+                if (4.0 * a * (pool.size() + 1) * resolution <= (1.0 + a) * (1.0 + a)) break;
+                cut = std::max(0.0, pool.front().first);
+                std::pop_heap(pool.begin(), pool.end());
+                pool.pop_back();
+            }
+        }
+        void collect(vector<int>& chosen) {
+            std::sort_heap(pool.begin(), pool.end());
+            double total = 1.0, square = 1.0;
+            for (const auto& [z, edge] : pool) {
+                const double a = amplitude(z);
+                total += a; square += a * a;
+                // Adding a no-larger amplitude increases the effective size.
+                if (total * total * resolution > square) break;
+                chosen.push_back(edge);
+            }
+        }
+    };
+
     vector<array<int, 2>> near_places(const Tree& t, const Model<S>& m) {
+        fitch.arrange(engine.modal.data());
         fitch.refresh(t);
         fitch.survey();
         const Graph& g = fitch.g;
-        const auto site = classes_of_sites();
-        const double z_cut = std::sqrt(2.0 * std::log((double)Resampling::DRAWS));
-        const size_t cap = MAX_PLACES;
-        using Place = std::pair<double, int>;          // deficit, edge
+        const double z_cut = std::sqrt(2.0 * std::log((double)DRAWS));
         vector<vector<int>> chosen(2 * g.E);
         #pragma omp parallel
         {
             typename Kernels::Arena mem;
-            vector<Place> pool;
+            Frontier frontier;
             #pragma omp for schedule(dynamic, 1)
             for (int d = 0; d < 2 * g.E; ++d) {
                 if (g.src[d ^ 1] < g.n) continue;
                 const Forecast f = forecast(t, m, d);
-                const double cut = std::min(f.most, z_cut);
-                pool.clear();
+                frontier.clear(std::min(f.most, z_cut));
                 auto skip = [&](int, auto&& bound) {
-                    const double z = pool.size() == cap ? std::min(cut, std::max(0.0, pool.front().first)) : cut;
                     const auto b = bound();
-                    return f.hopeless(b) || f.ceiling(b, z, data.m).score < 0.0;
+                    return f.hopeless(b) || f.ceiling(b, frontier.cut, data.m).score < 0.0;
                 };
-                Kernels::scan(fitch, site, RATES, d, mem, skip, [&](const typename Kernels::Hit& h) {
+                Kernels::scan(fitch, d, mem, skip, [&](const typename Kernels::Hit& h) {
                     const double sum = f.gain(h.gain), sd = std::sqrt(std::max(0.0, f.square(h.diff) - sum * sum / data.m));
-                    if (sum + cut * sd >= 0.0) {
-                        const Place p(sd > 0.0 ? -sum / sd : 0.0, h.z);
-                        if (pool.size() == cap) {
-                            if (!(p < pool.front())) return;
-                            std::pop_heap(pool.begin(), pool.end());
-                            pool.pop_back();
-                        }
-                        pool.push_back(p);
-                        std::push_heap(pool.begin(), pool.end());
-                    }
+                    if (sum >= 0.0) frontier.offer(sd > 0.0 ? -sum / sd : 0.0, h.z);
+                    else if (sd > 0.0) frontier.offer(-sum / sd, h.z);
                 });
-                const size_t keep = std::min(cap, pool.size());
-                const auto end = pool.begin() + keep;
-                std::partial_sort(pool.begin(), end, pool.end());
-                chosen[d].reserve(keep);
-                for (auto it = pool.begin(); it != end; ++it) chosen[d].push_back(it->second);
+                frontier.collect(chosen[d]);
             }
         }
         vector<array<int, 2>> out;
@@ -593,121 +517,143 @@ template<int S> struct TreeSearch {
         std::sort(q.begin(), q.end(), [](const Rearrangement& a, const Rearrangement& b) { return a.gain != b.gain ? a.gain > b.gain : std::tie(a.d, a.z) < std::tie(b.d, b.z); });
     }
 
-    // Records the value at x.t and takes a Newton step; returns the improvement still expected (0 when it is not worth another pass).
-    template<int D> double advance(Item<D>& x, Info<D>& v, double also, double tol) const {
-        if (std::isnan(v.ll) || (std::isinf(v.ll) && v.ll > 0.0)) throw std::runtime_error("TreeSearch::advance: non-finite candidate likelihood");
-        if (!(v.ll > -INFINITY)) return 0.0;
-        if (v.ll <= x.gain) return 0.0;
-        x.gain = v.ll;
-        x.best = x.t;
-        const auto [step_gain, next] = v.advance(x.t, min_branch_len(data.m));
-        const double expected = step_gain + also;
-        if (expected <= std::max(tol, TENTH * std::abs(x.gain))) return 0.0;
-        x.t = next;
-        return expected;
-    }
-
+    // A candidate while it is being fitted: the lengths to try, and what is best yet.
+    template<int D> struct Trial {
+        Fit<D>* fit;
+        array<double, D> t;
+        double gap = 0.0;                              // length of the gap at the best lengths
+        // Records the value at t and takes a Newton step; returns the improvement still expected (0 when it is not worth another pass).
+        double advance(Info<D>& v, double also, double tol, double min_t) {
+            if (std::isnan(v.ll) || (std::isinf(v.ll) && v.ll > 0.0)) throw std::runtime_error("TreeSearch: non-finite candidate likelihood");
+            if (!((float)v.ll > fit->gain)) return 0.0;
+            fit->gain = (float)v.ll;
+            for (int i = 0; i < D; ++i) fit->best[i] = (float)t[i];
+            array<double, D> safe;
+            const auto [gain, next] = v.advance(t, min_t, safe);
+            if (gain + also <= std::max(tol, TENTH * std::abs(v.ll))) return 0.0;
+            t = next;
+            return gain + also;
+        }
+    };
     // Fills the engine's lists with the remembered candidates that are wanted, at their best lengths. Returns where those are kept.
-    struct Listed { vector<Item<5>*> swap; vector<Item<3>*> move; };
+    struct Listed { Array<Fit<5>*> swap; Array<Fit<3>*> move; };
     template<class Wanted> Listed enlist(Wanted&& wanted) {
         const Graph& g = engine.g;
         Listed out;
         engine.clear();
-        for (int e = 0; e < g.E; ++e)
-            for (int j = 0; j < 2; ++j) {
-                auto& x = known.swaps[e][j];
-                if (g.src[2 * e] < g.n || g.src[2 * e + 1] < g.n || !wanted(x)) continue;
-                engine.swap.push_back({e, j, {}});
-                for (int k = 0; k < 5; ++k) engine.swap.back().t[k] = (float)x.best[k];
-                out.swap.push_back(&x);
-            }
-        vector<std::pair<Route, Item<3>*>> route;
-        for (int d = 0; d < 2 * g.E; ++d)
-            for (Offer& y : known.offers[d]) {
-                if (!wanted(y.fit)) continue;
-                Route r(g, d, y.z);
-                if (r.z != y.z) { y.z = r.z; std::swap(y.fit.best[1], y.fit.best[2]); }  // a change on the way has turned it round
-                if (r.through.size() > 1) route.emplace_back(std::move(r), &y.fit);      // the rest are interchanges
-            }
-        std::sort(route.begin(), route.end(), [](const auto& x, const auto& y) {
-            const Route &a = x.first, &b = y.first;
-            return std::tie(a.d, a.side, a.through, a.z) < std::tie(b.d, b.side, b.through, b.z);
-        });
-        for (const auto& [q, x] : route) { engine.add_move(q, x->best, known.gap[q.d].best[0]); out.move.push_back(x); }
+        for (int e = 0; e < g.E; ++e) for (int j = 0; j < 2; ++j) {
+            auto& x = known.swaps[e][j];
+            if (g.src[2 * e] < g.n || g.src[2 * e + 1] < g.n || !wanted(x)) continue;
+            engine.swap.push_back({e, j, {}});
+            std::copy_n(x.best.begin(), 5, engine.swap.back().t);
+            out.swap.push_back(&x);
+        }
+        Array<array<int, 2>> which;                    // subtree, offer
+        for (int d = 0; d < 2 * g.E; ++d) for (int k = known.first[d]; k < known.first[d + 1]; ++k) if (wanted(known.offers[k].fit)) which.push_back({d, k});
+        const auto of = engine.list((int)which.size(), [&](int k) { return array{which[k][0], known.offers[which[k][1]].z}; });
+        out.move.reserve(of.size());
+        for (size_t i = 0; i < of.size(); ++i) {
+            Offer& y = known.offers[which[of[i]][1]];
+            auto& c = engine.move[i];
+            if (y.z != c.z) { y.z = c.z; std::swap(y.fit.best[1], y.fit.best[2]); }      // a change on the way has turned it round
+            std::copy_n(y.fit.best.begin(), 3, c.t);
+            c.gap = known.gap[c.d].best[0];
+            out.move.push_back(&y.fit);
+        }
         return out;
     }
 
     // Profiles the candidates of a round for the tree the engine is set to; returns those that raise its log likelihood ll, best first.
     // A remembered candidate is due when the tree has gained more since it was measured than it fell short by then.
     vector<Rearrangement> profile(const Tree& t, const Model<S>& m, double ll, Scope scope) {
-        const double tol = single_resolution(ll);
+        const double tol = single_resolution(ll), min_t = min_branch_len(data.m);
         if (scope != Scope::DUE) nominate(t, m, scope);
-        const auto [swap, move] = enlist([&](const auto& x) {
+        const auto listed = enlist([&](const auto& x) {
             return scope == Scope::CHANGES ? std::isnan(x.seen) : scope == Scope::DUE ? x.gain + (ll - x.seen) > tol : x.seen != ll;
         });
         const Graph& g = engine.g;
-        auto& gap = known.gap;
-        const double min_t = min_branch_len(data.m);
         auto len = [&](int d) { return std::max(min_t, t.edges[d / 2].length); };
-        auto begin = [&](auto& x, const auto& lengths) { x.t = std::isfinite(x.gain) ? x.best : lengths; x.gain = -INFINITY; x.seen = ll; };
-        Pass p;
+        // Starts at the lengths that were best before, or at the present ones; returns whether it is the latter.
+        auto begin = [&](auto& x, auto* fit, const auto& lengths) {
+            const bool now = !std::isfinite(fit->gain);
+            x.fit = fit;
+            if (now) x.t = lengths; else std::copy(fit->best.begin(), fit->best.end(), x.t.begin());
+            fit->gain = -INFINITY;
+            fit->seen = ll;
+            return now;
+        };
+        Array<Trial<5>> swap(listed.swap.size());
+        Array<Trial<3>> move(listed.move.size());
+        Array<Trial<1>> gap(2 * g.E);
+        Pass now, later;                               // now: those that start at the present lengths
         for (int i = 0; i < (int)swap.size(); ++i) {
             const int e = engine.swap[i].e;
             const auto a = g.child[2 * e], b = g.child[2 * e + 1];
-            begin(*swap[i], array<double, 5>{len(a[0]), len(a[1]), len(b[0]), len(b[1]), len(2 * e)});
-            p.swap.push_back(i);
+            (begin(swap[i], listed.swap[i], array<double, 5>{len(a[0]), len(a[1]), len(b[0]), len(b[1]), len(2 * e)}) ? now : later).swap.push_back(i);
         }
-        for (int i = 0; i < (int)move.size(); ++i) {
-            const auto& c = engine.move[i];
-            begin(*move[i], array<double, 3>{len(c.d), 0.5 * len(c.z), 0.5 * len(c.z)});
-            if (i == 0 || engine.move[i - 1].d != c.d) begin(gap[c.d], array<double, 1>{len(c.a) + len(c.b)});
-            p.move.push_back(i);
-        }
-
-        vector<double> gap_at_best(move.size(), 0.0);
-        while (!p.move.empty() || !p.swap.empty()) {
-            p.gap.clear();
-            for (int i : p.move) {
-                auto& c = engine.move[i];
-                for (int k = 0; k < 3; ++k) c.t[k] = (float)move[i]->t[k];
-                c.gap = (float)gap[c.d].t[0];
-                if (p.gap.empty() || p.gap.back() != c.d) p.gap.push_back(c.d);
+        for (int i = 0, to; i < (int)move.size(); i = to) {                                    // a subtree with all its places
+            const int d = engine.move[i].d;
+            bool all = begin(gap[d], &known.gap[d], array<double, 1>{len(engine.move[i].a) + len(engine.move[i].b)});
+            for (to = i; to < (int)move.size() && engine.move[to].d == d; ++to) {
+                const double half = std::max(min_t, 0.5 * len(engine.move[to].z));
+                all &= begin(move[to], listed.move[to], array<double, 3>{len(d), half, half});
             }
-            for (int i : p.swap) for (int k = 0; k < 5; ++k) engine.swap[i].t[k] = (float)swap[i]->t[k];
-            engine.run(p);
+            for (int k = i; k < to; ++k) (all ? now : later).move.push_back(k);
+        }
 
+        auto enter = [&](Pass& x, bool grid) {         // the lengths to try
+            auto put = [&](double& t, float& o) { (void)grid; o = (float)t; };
+            x.gap.clear();
+            for (int i : x.move) {
+                auto& c = engine.move[i];
+                for (int k = 0; k < 3; ++k) put(move[i].t[k], c.t[k]);
+                put(gap[c.d].t[0], c.gap);
+                if (x.gap.empty() || x.gap.back() != c.d) x.gap.push_back(c.d);
+            }
+            for (int i : x.swap) for (int k = 0; k < 5; ++k) put(swap[i].t[k], engine.swap[i].t[k]);
+        };
+        while (!now.move.empty() || !now.swap.empty() || !later.move.empty() || !later.swap.empty()) {
+            enter(now, false); enter(later, true);
+            engine.run(now, later);
             // What the round has found (the best target of every subtree, every interchange) and what another pass would add to it.
             vector<double> top(2 * g.E, 0.0), hope(2 * g.E, 0.0), gap_step(2 * g.E, 0.0);
             double found = 0.0, more = 0.0;
-            vector<int> moves, swaps;
-            for (size_t k = 0; k < p.gap.size(); ++k) gap_step[p.gap[k]] = advance<1>(gap[p.gap[k]], p.g[k], 0.0, tol);
-            for (size_t k = 0; k < p.move.size(); ++k) {
-                const int i = p.move[k], d = engine.move[i].d;
-                const double before = move[i]->gain, expected = advance<3>(*move[i], p.m[k], gap_step[d], tol);
-                if (move[i]->gain > before) gap_at_best[i] = engine.move[i].gap;
-                if (expected > 0.0) { moves.push_back(i); hope[d] = std::max(hope[d], move[i]->gain + expected); }
+            Pass next;
+            for (Pass* x : {&now, &later}) {
+                for (size_t k = 0; k < x->gap.size(); ++k) gap_step[x->gap[k]] = gap[x->gap[k]].advance(x->g[k], 0.0, tol, min_t);
+                for (size_t k = 0; k < x->move.size(); ++k) {
+                    const int i = x->move[k], d = engine.move[i].d;
+                    const float before = move[i].fit->gain;
+                    const double expected = move[i].advance(x->m[k], gap_step[d], tol, min_t);
+                    if (move[i].fit->gain > before) move[i].gap = engine.move[i].gap;
+                    if (expected > 0.0) { next.move.push_back(i); hope[d] = std::max(hope[d], move[i].fit->gain + expected); }
+                }
+                for (size_t k = 0; k < x->swap.size(); ++k) {
+                    const int i = x->swap[k];
+                    const double expected = swap[i].advance(x->s[k], 0.0, tol, min_t);
+                    if (expected > 0.0) { next.swap.push_back(i); more += std::max(0.0, swap[i].fit->gain + expected) - std::max(0.0, (double)swap[i].fit->gain); }
+                }
             }
-            for (size_t k = 0; k < p.swap.size(); ++k) {
-                const int i = p.swap[k];
-                const double expected = advance<5>(*swap[i], p.s[k], 0.0, tol);
-                if (expected > 0.0) { swaps.push_back(i); more += std::max(0.0, swap[i]->gain + expected) - std::max(0.0, swap[i]->gain); }
-            }
-            for (size_t i = 0; i < move.size(); ++i) top[engine.move[i].d] = std::max(top[engine.move[i].d], move[i]->gain);
+            for (size_t i = 0; i < move.size(); ++i) top[engine.move[i].d] = std::max(top[engine.move[i].d], (double)move[i].fit->gain);
             for (int d = 0; d < 2 * g.E; ++d) { found += top[d]; more += std::max(0.0, hope[d] - top[d]); }
-            for (const auto* x : swap) found += std::max(0.0, x->gain);
-            p.move = std::move(moves);
-            p.swap = std::move(swaps);
+            for (const auto& x : swap) found += std::max(0.0, (double)x.fit->gain);
+            std::sort(next.move.begin(), next.move.end());
+            std::sort(next.swap.begin(), next.swap.end());
+            now.move.clear(); now.swap.clear();
+            later.move.swap(next.move); later.swap.swap(next.swap);
             if (more <= std::max(tol, TENTH * found)) break;
         }
 
-        for (size_t i = 0; i < swap.size(); ++i) for (int k = 0; k < 5; ++k) engine.swap[i].t[k] = (float)swap[i]->best[k];
-        for (size_t i = 0; i < move.size(); ++i) {
-            for (int k = 0; k < 3; ++k) engine.move[i].t[k] = (float)move[i]->best[k];
-            engine.move[i].gap = (float)gap_at_best[i];
-        }
         vector<Rearrangement> ready;
-        for (size_t i = 0; i < swap.size(); ++i) if (swap[i]->gain > tol) ready.push_back(candidate((int)i, swap[i]->gain));
-        for (size_t i = 0; i < move.size(); ++i) if (move[i]->gain > tol) ready.push_back(candidate((int)(swap.size() + i), move[i]->gain));
+        for (int i = 0; i < (int)swap.size(); ++i) {
+            std::copy_n(swap[i].fit->best.begin(), 5, engine.swap[i].t);
+            if (swap[i].fit->gain > tol) ready.push_back(candidate(i, swap[i].fit->gain));
+        }
+        for (int i = 0; i < (int)move.size(); ++i) {
+            std::copy_n(move[i].fit->best.begin(), 3, engine.move[i].t);
+            engine.move[i].gap = (float)move[i].gap;
+            if (move[i].fit->gain > tol) ready.push_back(candidate((int)swap.size() + i, move[i].fit->gain));
+        }
         sort_by_gain(ready);
         return ready;
     }
@@ -810,7 +756,7 @@ template<int S> struct TreeSearch {
                 }
             }
             if (p.swap.empty()) return;
-            engine.run(p);
+            engine.run(p, true);
             mean /= inner;
             vector<int> size(2 * g.E, 1);              // taxa behind every directed edge
             for (int d : g.order) if (g.src[d] >= g.n) size[d] = size[g.child[d][0]] + size[g.child[d][1]];
@@ -881,7 +827,7 @@ template<int S> struct TreeSearch {
     // same, so half the difference of the two values is the gain.
     double fuse(Tree& t, Model<S>& m, const Tree& other, const Model<S>& its) {
         const Differences<S> parts(t, other, min_branch_len(data.m));
-        vector<typename RatioEngine<S>::Patch> patch[2];
+        vector<typename TreeEngine<S>::Patch> patch[2];
         for (const auto& p : parts.part) for (int k = 0; k < 2; ++k) patch[k].push_back(p.patch[k]);
         engine.set(other, its);
         engine.posterior();
@@ -910,104 +856,70 @@ template<int S> struct TreeSearch {
         return 0.0;
     }
 
-    static constexpr int BATCH = 8;                    // draws prepared together
-    // What every candidate in the engine's lists would gain on BATCH resampled alignments, numbered from `first`.
-    // Uses O(P) Walker alias (sites <= 65,536) or O(P) Poisson draws (sites > 65,536) seeded by CLADON_SUPPORT_SEED.
-    vector<float> resampled_gains(int first) {
+    // A move incurs its observed likelihood loss on the way out of a local
+    // optimum. Ask whether the expected surplus on resamples that favor it
+    // can cover that loss. For gain L, this is E[L] + E[L | L > 0],
+    // evaluated with a normal approximation using the exact multinomial
+    // mean and variance of the site deltas. This ranks proposals only:
+    // acceptance and fusion are still fits on the observed alignment.
+    vector<Rearrangement> opportunities(double tol) {
         const int P = data.p, swaps = (int)engine.swap.size(), K = swaps + (int)engine.move.size();
-        vector<float> count((size_t)P * BATCH, 0.0f), won((size_t)K * BATCH, 0.0f);
-        const char* s_env = std::getenv("CLADON_SUPPORT_SEED");
-        const uint64_t seed_mix = s_env ? std::strtoull(s_env, nullptr, 10) * 0xBF58476D1CE4E5B9ULL : 0ULL;
-        const int64_t total_sites = data.m;
-        vector<double> keep;
-        vector<int> other;
-        if (total_sites <= Resampling::EXACT) {
-            keep.resize(P); other.resize(P);
-            vector<int> low, high;
-            for (int c = 0; c < P; ++c) {
-                keep[c] = (double)data.weight[c] / (double)total_sites * P;
-                other[c] = c;
-                (keep[c] < 1.0 ? low : high).push_back(c);
-            }
-            while (!low.empty() && !high.empty()) {
-                const int a = low.back(), b = high.back();
-                low.pop_back(); high.pop_back();
-                other[a] = b;
-                keep[b] = keep[b] + keep[a] - 1.0;
-                (keep[b] < 1.0 ? low : high).push_back(b);
-            }
-            for (int c : low) keep[c] = 1.0;
-            for (int c : high) keep[c] = 1.0;
-        }
-        for (int b = 0; b < BATCH; ++b) {
-            uint64_t x = scramble((uint64_t)(first + b)) ^ seed_mix;
-            if (total_sites <= Resampling::EXACT) {
-                for (int64_t j = 0; j < total_sites; ++j) {
-                    const int c = (int)(Resampling::next(x) % (uint64_t)P);
-                    const int pick = Resampling::uniform(x) < keep[c] ? c : other[c];
-                    count[(size_t)pick * BATCH + b] += 1.0f;
-                }
-            } else {
-                for (int c = 0; c < P; ++c) {
-                    const double mean = data.weight[c];
-                    if (mean < 30.0) {
-                        const double stop = std::exp(-mean);
-                        double prod = 1.0; int k = 0;
-                        do { ++k; prod *= std::max(1e-16, Resampling::uniform(x)); } while (prod > stop);
-                        count[(size_t)c * BATCH + b] = (float)(k - 1);
-                    } else {
-                        const double u = std::max(1e-16, Resampling::uniform(x)), v = Resampling::uniform(x);
-                        count[(size_t)c * BATCH + b] = (float)std::max(0.0, std::round(mean + std::sqrt(mean) * std::sqrt(-2.0 * std::log(u)) * std::cos(6.283185307179586 * v)));
-                    }
-                }
-            }
-        }
-        const int group = (int)std::min<size_t>(2 * engine.g.E, std::max<size_t>(1, (size_t(1) << 25) / P));      // affects memory only
+        const int group = (int)std::min<size_t>(2 * engine.g.E, std::max<size_t>(1, (size_t(1) << 22) / P));      // memory only
+        AlignedArray<float> x((size_t)group * P);
+        vector<double> score(K);
         for (int from = 0; from < K; from += group) {
             const int size = std::min(group, K - from);
             Pass p;
             for (int k = from; k < from + size; ++k) (k < swaps ? p.swap : p.move).push_back(k < swaps ? k : k - swaps);
-            vector<float> x((size_t)size * P);
-            engine.sites(p, x.data());
-            resample_gemm_full<BATCH, false>(x.data(), P, count.data(), won.data() + (size_t)from * BATCH, size, P);
+            engine.sites(p, x.get());
+            #pragma omp parallel for schedule(static)
+            for (int k = 0; k < size; ++k) {
+                double mean = 0.0, second = 0.0;
+                for (int c = 0; c < P; ++c) {
+                    const double v = x.get()[(size_t)k * P + c], w = data.weight[c];
+                    mean += v * w; second += v * v * w;
+                }
+                const double sigma = std::sqrt(std::max(0.0, second - mean * mean / data.m));
+                // For z = mean/sigma <= -1 the normal excess over zero is
+                // below sigma/|z| (Mills' bound), never enough to pay the
+                // loss. This also avoids dividing two vanishing tails.
+                if (!(mean > -sigma)) continue;
+                if (sigma == 0.0) { score[from + k] = 2.0 * mean; continue; }
+                const double z = mean / sigma;
+                const double p = 0.5 * std::erfc(-z / std::sqrt(2.0));
+                const double excess = mean * p + sigma * std::exp(-0.5 * z * z) / std::sqrt(2.0 * std::acos(-1.0));
+                score[from + k] = mean + excess / p;
+            }
         }
-        return won;
+        vector<Rearrangement> winner;
+        for (int k = 0; k < K; ++k) if (score[k] > tol) winner.push_back(candidate(k, score[k]));
+        sort_by_gain(winner);
+        return winner;
     }
 
-    // The moves worth another look at an optimum are those the data cannot reject, because they would win on a resampled alignment. A draw
-    // resamples the sites, applies every compatible move that wins there, climbs back on the real data around the changes, and keeps the
-    // better version of each part in which the outcome differs from the tree. Ends with the first draw that adds less than a tenth of what
-    // the draws have added. Returns whether the tree is better.
+    // Perturb disconnected parts together, climb on the real data, and
+    // fuse only the parts whose refitted likelihood improves. If that pays
+    // for another pass, try the next compatible set from the same optimum.
     bool escape(Tree& t, Model<S>& m) {
         const Tree base = t;
-        const Model<S> start = m;
-        const Memory first = known;                    // at base; known itself goes with t
+        const Memory first = known;
         engine.set(t, m);
         const double tol = single_resolution(engine.posterior());
         const Graph g = engine.g;
         enlist([](const auto&) { return true; });
-        const auto moves = engine.move;
-        const auto swaps = engine.swap;
-        const auto steps = engine.steps;
-        const int depth = engine.depth;
-        vector<Rearrangement> all;
-        for (int k = 0; k < (int)(swaps.size() + moves.size()); ++k) all.push_back(candidate(k, 0.0));
+        auto winner = opportunities(tol);
         auto apply = [&](const Rearrangement& q, Tree& u) { q.apply(g, base, u, min_branch_len(data.m)); };
-        vector<float> won;
         double total = 0.0;
-        for (int draw = 0;; ++draw) {
-            if (draw % BATCH == 0) {
-                engine.move = moves; engine.swap = swaps; engine.steps = steps; engine.depth = depth;
-                engine.set(base, start);
-                engine.posterior();
-                won = resampled_gains(draw);
-            }
-            vector<Rearrangement> winner, taken;
-            for (size_t k = 0; k < all.size(); ++k)
-                if (const float gain = won[k * BATCH + draw % BATCH]; gain > 0.0f) { winner.push_back(all[k]); winner.back().gain = gain; }
-            sort_by_gain(winner);
+        while (!winner.empty()) {
             Tree u = base;
-            for (int i : compatible(g, base, winner, apply)) { apply(winner[i], u); taken.push_back(winner[i]); }
+            vector<Rearrangement> taken;
+            for (int i : compatible(g, base, winner, apply)) {
+                apply(winner[i], u);
+                taken.push_back(winner[i]);
+                winner[i].gain = 0.0;
+            }
+            if (taken.empty()) break;
+            std::erase_if(winner, [](const auto& q) { return q.gain == 0.0; });
             u.rebuild_adj();
             heat(g, taken);
             Model<S> w = m;
@@ -1018,8 +930,9 @@ template<int S> struct TreeSearch {
             known = std::move(own);
             const double gain = fuse(t, m, u, w);
             total += gain;
-            if (gain <= std::max(tol, TENTH * total)) return total > 0.0;
+            if (gain <= std::max(tol, TENTH * total)) break;
         }
+        return total > 0.0;
     }
 
     void run(Tree& t, Model<S>& m) {
@@ -1084,7 +997,10 @@ InferredTree infer_ml_tree(int N, int M, const uint8_t* aln, int candidates, con
     out.alpha = model.alpha;
     search.engine.set(out.tree, model);
     search.engine.posterior();
-    branch_supports(search.engine, out.tree, out.ll, search.near_places(out.tree, model));
+    search.known = {};
+    const auto places = search.near_places(out.tree, model);
+    search.fitch.release();
+    branch_supports(search.engine, out.tree, out.ll, places);
     return out;
 }
 

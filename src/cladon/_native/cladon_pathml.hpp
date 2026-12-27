@@ -5,7 +5,7 @@
 //   * reference log likelihood in double precision
 //   * one fit for all parameters: expected changes and dwell times, projected L-BFGS in variance-stabilised coordinates
 //   * bit-parallel Fitch parsimony
-// The topology search lives in cladon_tree_search.hpp, its single-precision engine in cladon_ratio_engine.hpp.
+// The topology search lives in cladon_tree_search.hpp, its single-precision engine in cladon_tree_engine.hpp.
 // =================================================================================================
 #include "cladon_phylo_core.hpp"
 #include <algorithm>
@@ -21,7 +21,14 @@
 #include <string>
 #include <tuple>
 #include <utility>
+#include <new>
 #include <vector>
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/mman.h>
+#define CLADON_MMAP 1
+#else
+#define CLADON_MMAP 0
+#endif
 
 namespace cladon {
 namespace pathml {
@@ -35,6 +42,42 @@ inline constexpr int RATES = 4;
 using Rates = array<double, RATES>;
 template<int S> using Mat = array<double, S * S>;
 using Vec = vector<double>;
+
+// Memory of large arrays comes straight from the system and goes back to it at once, so the process holds no more than is in use. Arrays start
+// at a cache line.
+template<class T> struct Direct {
+    using value_type = T;
+    static constexpr size_t ALIGN = 64;
+    static constexpr size_t LARGE = CLADON_MMAP ? size_t(1) << 18 : ~size_t(0);
+    Direct() = default;
+    template<class U> Direct(const Direct<U>&) {}
+    static size_t aligned_bytes(size_t n) {
+        if (n > (std::numeric_limits<size_t>::max() - ALIGN) / sizeof(T)) throw std::bad_alloc();
+        return std::max<size_t>(ALIGN, ((n * sizeof(T) + ALIGN - 1) / ALIGN) * ALIGN);
+    }
+    T* allocate(size_t n) {
+        const size_t bytes = aligned_bytes(n);
+#if CLADON_MMAP
+        if (bytes >= LARGE) {
+            void* q = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (q == MAP_FAILED) throw std::bad_alloc();
+            return static_cast<T*>(q);
+        }
+#endif
+        return static_cast<T*>(::operator new(bytes, std::align_val_t{ALIGN}));
+    }
+    void deallocate(T* q, size_t n) noexcept {
+        if (!q) return;
+        const size_t bytes = std::max<size_t>(ALIGN, ((n * sizeof(T) + ALIGN - 1) / ALIGN) * ALIGN);
+#if CLADON_MMAP
+        if (bytes >= LARGE) { munmap(q, bytes); return; }
+#endif
+        ::operator delete(q, std::align_val_t{ALIGN});
+    }
+    template<class U> bool operator==(const Direct<U>&) const { return true; }
+};
+template<class T> using Array = vector<T, Direct<T>>;
+
 inline constexpr double EPS = std::numeric_limits<double>::epsilon();
 inline double resolution(double ll) { return std::sqrt(EPS) * std::max(1.0, std::abs(ll)); }
 inline void require(bool ok, const char* msg) { if (!ok) throw std::runtime_error(msg); }
@@ -133,7 +176,7 @@ inline array<int, 2> inputs(const Tree& t, int d) {
 
 struct Graph {
     int n = 0, V_cnt = 0, E = 0;
-    vector<int> src, order, level, parent;
+    vector<int> src, order, level, parent, up;     // seen from vertex src[0]: distance, next vertex and the directed edge that leads there
     vector<array<int, 2>> child;
     vector<array<int, 3>> leaving; // directed edges that leave each vertex
     Graph() = default;
@@ -151,14 +194,15 @@ struct Graph {
             for (int& x : leaving[src[d]]) if (x < 0) { x = d; break; }
         order.clear(); order.reserve(2 * E);
         order.push_back(0); order.push_back(1);
-        parent.resize(V_cnt); level.resize(V_cnt);
+        parent.resize(V_cnt); level.resize(V_cnt); up.assign(V_cnt, -1);
         parent[src[0]] = -1; level[src[0]] = 0;
-        parent[src[1]] = src[0]; level[src[1]] = 1;
+        parent[src[1]] = src[0]; level[src[1]] = 1; up[src[1]] = 1;
         for (int i = 0; i < (int)order.size(); ++i) {
             int d = order[i]; if (src[d] < n) continue;
             for (int q : child[d]) {
                 order.push_back(q);
                 parent[src[q]] = src[d];
+                up[src[q]] = q;
                 level[src[q]] = level[src[d]] + 1;
             }
             require((int)order.size() <= E + 1, "cycle in tree");
@@ -187,6 +231,42 @@ struct Graph {
     }
 };
 
+// Stable prefix radix sort over alignment columns: only columns whose first `row` states
+// tie are partitioned further. Outputs representative column indices and exact integer multiplicities.
+template<int LastState>
+inline int column_classes(int n, int m, const uint8_t* raw, int* index, int* counts) {
+    std::iota(index, index + m, 0);
+    struct Prefix { int begin, end, row; };
+    vector<Prefix> stack{{0, m, 0}};
+    int p = 0;
+    while (!stack.empty()) {
+        auto [begin, end, row] = stack.back();
+        stack.pop_back();
+        while (end - begin > 1 && row < n) {
+            const uint8_t* r = raw + (size_t)row * (size_t)m;
+            auto state = [&](int k) { return std::min<int>(LastState, r[index[k]]); };
+            int next[LastState + 1]{};
+            for (int k = begin; k < end; ++k) ++next[state(k)];
+            ++row;
+            if (next[state(begin)] == end - begin) continue;
+            int pos = end;
+            for (int s = LastState; s >= 0; --s) if (next[s]) {
+                stack.push_back({pos - next[s], pos, row});
+                pos -= next[s];
+                next[s] = pos;
+            }
+            for (int k = begin; k < end; ++k) counts[next[state(k)]++] = index[k];
+            std::copy(counts + begin, counts + end, index + begin);
+            end = begin;
+        }
+        if (begin < end) {
+            index[p] = index[begin];
+            counts[p++] = end - begin;
+        }
+    }
+    return p;
+}
+
 template<int S> struct Data {
     static constexpr uint32_t full = (1u << S) - 1u;
     int n = 0, m = 0, p = 0;
@@ -206,27 +286,16 @@ template<int S> struct Data {
     // Build directly from CLADON's already-canonicalized row-major uint8 matrix [N * M]
     Data(int n0, int m0, const uint8_t* raw) : n(n0), m(m0), p(0) {
         require(n >= 3 && m > 0, "a tree needs at least three taxa and one site");
-        vector<uint8_t> cols((size_t)n * m);
-        vector<int> rank(m); std::iota(rank.begin(), rank.end(), 0);
-        for (int s = 0; s < m; ++s)
-            for (int i = 0; i < n; ++i) {
-                uint8_t v = raw[(size_t)i * m + s];
-                cols[(size_t)s * n + i] = (v < (uint8_t)S) ? v : (uint8_t)S;
-            }
-        auto cmp = [&](int a, int b) { return std::memcmp(&cols[(size_t)a * n], &cols[(size_t)b * n], n) < 0; };
-        std::sort(rank.begin(), rank.end(), cmp);
-        vector<int> rep;
-        for (int s : rank) {
-            if (!rep.empty() && !cmp(rep.back(), s)) ++weight.back();
-            else { rep.push_back(s); weight.push_back(1); }
+        vector<int> rep(m);
+        {
+            vector<int> counts(m);
+            p = column_classes<S>(n, m, raw, rep.data(), counts.data());
+            weight.assign(counts.begin(), counts.begin() + p);
         }
-        p = (int)rep.size();
-        obs.resize((size_t)n * p);
-        for (int c = 0; c < p; ++c) {
-            for (int i = 0; i < n; ++i) {
-                obs[(size_t)i * p + c] = cols[(size_t)rep[c] * n + i];
-            }
-        }
+        obs.resize((size_t)n * (size_t)p);
+        for (int i = 0; i < n; ++i)
+            for (int c = 0; c < p; ++c)
+                obs[(size_t)i * (size_t)p + c] = std::min<uint8_t>(S, raw[(size_t)i * (size_t)m + rep[c]]);
     }
 };
 
@@ -318,11 +387,11 @@ template<int S> struct Model {
 template<int S> struct Stats {
     // store dwell[i] = w directly (ZERO division by T = t*rate that can underflow to 0/0!)
     struct ER { array<double, S> dwell{}; double num = 0.0, haz = 0.0; };
-    vector<array<ER, RATES>> branch;
+    Array<array<ER, RATES>> branch;
     Mat<S> num{};
     double ll = 0.0;
 
-    void accumulate(const Tree& t, const Model<S>& m, const vector<double>& covariance) {
+    void accumulate(const Tree& t, const Model<S>& m, const Array<double>& covariance) {
         int E = (int)t.edges.size();
         branch.resize(E); num.fill(0.0);
         vector<Mat<S>> counts(E);
@@ -355,12 +424,9 @@ template<int S> struct Stats {
 template<int S> double log_likelihood(const Data<S>& data, const Tree& t, const Model<S>& m) {
     constexpr int W = 8;                        // site patterns per block
     constexpr double LOW = 0x1p-256;            // partial likelihoods below this are multiplied by its inverse
+    constexpr int GROUP = 256;                  // blocks, and edges whose matrices are held, at a time; affects memory only
     using Partial = array<double, S * W>;
     const Graph g(t);
-    vector<Mat<S>> P((size_t)g.E * RATES);
-    #pragma omp parallel for schedule(static)
-    for (int e = 0; e < g.E; ++e)
-        for (int r = 0; r < RATES; ++r) m.eig.template transition_P_fixed<S>(m.rate[r] * t.edges[e].length, P[(size_t)e * RATES + r].data());
 
     // Depth first with the larger subtree first, so that few partial results wait at any time. Edge 0 comes last, from both sides.
     vector<int> taxa(2 * g.E, 1), order, stack;
@@ -381,19 +447,28 @@ template<int S> double log_likelihood(const Data<S>& data, const Tree& t, const 
     }
     size_t waiting = 0, most = 0;
     for (int d : order) { waiting += g.src[d] < g.n ? 1 : -1; most = std::max(most, waiting + 1); }
+    const size_t depth = most + 1;
 
     const int blocks = (data.p + W - 1) / W;
     vector<double> part(blocks, 0.0);
-    #pragma omp parallel
-    {
-        vector<Partial> f(most + 1);
-        #pragma omp for schedule(static)
-        for (int c = 0; c < blocks; ++c) {
-            double like[RATES][W]{};
-            int scaled[RATES][W]{};
-            for (int r = 0; r < RATES; ++r) {
-                size_t top = 0;
-                for (int d : order) {
+    Array<Mat<S>> P((size_t)std::min<size_t>(GROUP, order.size()) * RATES);
+    Array<Partial> f((size_t)std::min(GROUP, blocks) * RATES * depth);
+    for (int first = 0; first < blocks; first += GROUP) {
+        const int units = std::min(GROUP, blocks - first) * RATES;
+        vector<size_t> tops(units, 0);
+        vector<array<int, W>> scaled(units, array<int, W>{});
+        for (size_t from = 0; from < order.size(); from += GROUP) {
+            const int size = (int)std::min<size_t>(GROUP, order.size() - from);
+            #pragma omp parallel for schedule(static)
+            for (int k = 0; k < size * RATES; ++k)
+                m.eig.template transition_P_fixed<S>(m.rate[k % RATES] * t.edges[order[from + k / RATES] / 2].length, P[k].data());
+            #pragma omp parallel for schedule(static)
+            for (int u = 0; u < units; ++u) {
+                const int c = first + u / RATES, r = u % RATES;
+                Partial* const own = f.data() + (size_t)u * depth;
+                size_t top = tops[u];
+                for (int i = 0; i < size; ++i) {
+                    const int d = order[from + i];
                     Partial x;
                     if (const int v = g.src[d]; v < g.n) {
                         x.fill(0.0);
@@ -403,30 +478,38 @@ template<int S> double log_likelihood(const Data<S>& data, const Tree& t, const 
                         }
                     } else {
                         top -= 2;
-                        for (int k = 0; k < S * W; ++k) x[k] = f[top][k] * f[top + 1][k];
+                        for (int k = 0; k < S * W; ++k) x[k] = own[top][k] * own[top + 1][k];
                     }
-                    Partial& y = f[top++];
+                    Partial& y = own[top++];
                     if (d == 0) { y = x; continue; }
-                    const double* A = P[(size_t)(d / 2) * RATES + r].data();
+                    const double* A = P[(size_t)i * RATES + r].data();
                     y.fill(0.0);
-                    for (int i = 0; i < S; ++i)
+                    for (int a = 0; a < S; ++a)
                         for (int k = 0; k < S; ++k) {
-                            const double a = std::max(0.0, A[i * S + k]);
-                            for (int j = 0; j < W; ++j) y[i * W + j] += a * x[k * W + j];
+                            const double p = std::max(0.0, A[a * S + k]);
+                            for (int j = 0; j < W; ++j) y[a * W + j] += p * x[k * W + j];
                         }
                     for (int j = 0; j < W; ++j) {
                         double high = 0.0;
                         for (int s = 0; s < S; ++s) high = std::max(high, y[s * W + j]);
-                        for (; high > 0.0 && high < LOW; high /= LOW, ++scaled[r][j]) for (int s = 0; s < S; ++s) y[s * W + j] /= LOW;
+                        for (; high > 0.0 && high < LOW; high /= LOW, ++scaled[u][j]) for (int s = 0; s < S; ++s) y[s * W + j] /= LOW;
                     }
                 }
-                for (int s = 0; s < S; ++s) for (int j = 0; j < W; ++j) like[r][j] += m.pi[s] * f[0][s * W + j] * f[1][s * W + j];
+                tops[u] = top;
+            }
+        }
+        for (int c = first; c < first + units / RATES; ++c) {
+            double like[RATES][W]{};
+            const auto* scale = scaled.data() + (size_t)(c - first) * RATES;
+            for (int r = 0; r < RATES; ++r) {
+                const Partial* own = f.data() + ((size_t)(c - first) * RATES + r) * depth;
+                for (int s = 0; s < S; ++s) for (int j = 0; j < W; ++j) like[r][j] += m.pi[s] * own[0][s * W + j] * own[1][s * W + j];
             }
             for (int j = 0; j < W && c * W + j < data.p; ++j) {
                 int least = std::numeric_limits<int>::max();
-                for (int r = 0; r < RATES; ++r) if (like[r][j] > 0.0) least = std::min(least, scaled[r][j]);
+                for (int r = 0; r < RATES; ++r) if (like[r][j] > 0.0) least = std::min(least, scale[r][j]);
                 double sum = 0.0;
-                for (int r = 0; r < RATES; ++r) if (like[r][j] > 0.0) sum += like[r][j] * std::pow(LOW, scaled[r][j] - least) / RATES;
+                for (int r = 0; r < RATES; ++r) if (like[r][j] > 0.0) sum += like[r][j] * std::pow(LOW, scale[r][j] - least) / RATES;
                 part[c] += data.weight[c * W + j] * (std::log(sum) + least * std::log(LOW));
             }
         }
@@ -609,6 +692,7 @@ template<int S, class Eval> double fit_parameters(Eval&& eval, Tree& t, Model<S>
     if (m.alpha < 0.02 || m.alpha > 1e6) { m.alpha = std::clamp(m.alpha, 0.02, 1e6); m.rebuild(); }
     Stats<S> z;
     double ll = eval(t, m, z);
+    require(std::isfinite(ll), "nonfinite likelihood");
     const double start = ll;
     double tol = (stop > 0.0) ? stop : resolution(ll);
     Coordinates<S> c(z, t, m, all, min_t);
@@ -628,7 +712,8 @@ template<int S, class Eval> double fit_parameters(Eval&& eval, Tree& t, Model<S>
             double predicted = vdot(g, vdelta(x1, x));
             if (predicted <= 0.0) { step *= 0.5; continue; }
             if (!c.decode(x1, test, mod)) { step *= 0.5; continue; }
-            next = eval(test, mod, z);
+            next = eval(test, mod, z);                       // -inf where a trial model rules out what is seen
+            require(!std::isnan(next), "nonfinite likelihood");
             if (next > ll && next - ll >= std::sqrt(EPS) * predicted) { accepted = true; break; }
             if (std::abs(next - ll) <= EPS * std::abs(ll) && predicted < tol) break;
             step *= 0.5;
@@ -649,13 +734,21 @@ template<int S, class Eval> double fit_parameters(Eval&& eval, Tree& t, Model<S>
 template<int D> struct Info {
     using Col = array<double, D>;
     using Mat0 = array<Col, D>;
-    double ll = 0.0; Col g{}; Mat0 h{};
+    double ll = 0.0, out = 0.0; Col g{}; Mat0 h{};     // out: expected changes per unit of length, over all sites
     void add(const Info& z) {
-        ll += z.ll;
+        ll += z.ll; out += z.out;
         for (int j = 0; j < D; ++j) {
             g[j] += z.g[j];
             for (int k = 0; k <= j; ++k) h[j][k] += z.h[j][k];
         }
+    }
+    // As below; a length whose changes are all certain can at most double in a Newton step, so where the expectation-maximisation step leads
+    // further, it is taken. safe: that step for every length, which cannot lower the likelihood.
+    std::pair<double, Col> advance(const Col& x, double min_t, Col& safe) {
+        for (int i = 0; i < D; ++i) safe[i] = std::clamp(out > 0.0 ? x[i] * (1.0 + g[i] / out) : x[i], min_t, 10.0);
+        auto [gain, to] = advance(x, min_t);
+        if (gain > 0.0) for (int i = 0; i < D; ++i) if (safe[i] > 2.0 * x[i] && safe[i] > to[i]) to[i] = safe[i];
+        return {gain, to};
     }
     std::pair<double, Col> advance(const Col& x, double min_t) {
         double trace = 0.0; for (int j = 0; j < D; ++j) trace += h[j][j];
@@ -696,95 +789,6 @@ template<int D> struct Info {
             if (cert) break;
         }
         return {gain, best};
-    }
-};
-
-// =================================================================================================
-// Bit-parallel Fitch parsimony over the informative sites
-// =================================================================================================
-template<int S> struct Fitch {
-    using Word = array<uint64_t, S>;
-    using D = Data<S>;
-    const D& a;
-    int n, width, used;
-    Graph g;
-    vector<Word> leaves, f;
-    vector<Word> found;              // per directed edge: states seen among the taxa behind it
-    vector<int> sites, taxa;         // informative sites; taxa behind every directed edge
-    vector<const Word*> msg;
-
-    static inline int conflict(const Word& x, const Word& y) {
-        uint64_t ok = 0; for (int i = 0; i < S; ++i) ok |= x[i] & y[i];
-        return std::popcount(~ok);
-    }
-    static inline uint64_t combine(Word& z, const Word& x, const Word& y) {
-        uint64_t ok = 0; for (int i = 0; i < S; ++i) { z[i] = x[i] & y[i]; ok |= z[i]; }
-        for (int i = 0; i < S; ++i) z[i] |= (x[i] | y[i]) & ~ok;
-        return ~ok;
-    }
-    static inline int disjoint(const Word* x, const Word* y, int w) { int c = 0; for (int k = 0; k < w; ++k) c += conflict(x[k], y[k]); return c; }
-    static inline void merge(Word* o, const Word* x, const Word* y, int w) { for (int k = 0; k < w; ++k) combine(o[k], x[k], y[k]); }
-
-    explicit Fitch(const D& a0) : a(a0), n(a.n) {
-        vector<int> v;
-        for (int s = 0; s < a.p; ++s) {
-            array<int, S> c{}; uint32_t common = D::full;
-            for (int i = 0; i < n; ++i) {
-                uint32_t m = a.get(i, s); common &= m;
-                if (m != D::full && std::has_single_bit(m)) ++c[std::countr_zero(m)];
-            }
-            if (common) continue;
-            if (std::count_if(c.begin(), c.end(), [](int x) { return x >= 2; }) < 2) continue;
-            for (int k = 0; k < a.weight[s]; ++k) v.push_back(s);
-        }
-        sites = std::move(v); used = (int)sites.size();
-        width = std::max(1, (used + 63) / 64);
-        Word all; all.fill(~uint64_t(0));
-        leaves.assign((size_t)n * width, all);
-        for (int i = 0; i < n; ++i) {
-            for (int c = 0; c < used; ++c) {
-                uint32_t v0 = a.get(i, sites[c]);
-                auto& w = leaves[(size_t)i * width + c / 64];
-                for (int j = 0; j < S; ++j) if (!(v0 & (1u << j))) w[j] &= ~(uint64_t(1) << (c % 64));
-            }
-        }
-        f.resize((size_t)2 * (2 * n - 3) * width);
-        msg.resize(2 * (2 * n - 3));
-    }
-
-    int refresh(const Tree& t) {
-        g.reset(t); int val = 0, pos = 0;
-        for (int d : g.order) {
-            int u = g.src[d];
-            if (u < n) msg[d] = &leaves[(size_t)u * width];
-            else {
-                auto [x, y] = g.child[d]; auto* target = &f[(size_t)d * width]; msg[d] = target;
-                if (pos <= g.E) { for (int k = 0; k < width; ++k) val += std::popcount(combine(target[k], msg[x][k], msg[y][k])); }
-                else merge(target, msg[x], msg[y], width);
-            }
-            ++pos;
-        }
-        return val + disjoint(msg[0], msg[1], width);
-    }
-
-    // Fills in found and taxa for the current tree. Taxa without an observed state at a site add nothing there.
-    void survey() {
-        found.resize((size_t)2 * g.E * width);
-        taxa.assign(2 * g.E, 1);
-        for (int d : g.order) {
-            Word* o = &found[(size_t)d * width];
-            if (g.src[d] < n) {
-                for (int k = 0; k < width; ++k) {
-                    uint64_t missing = ~uint64_t(0);
-                    for (int s = 0; s < S; ++s) missing &= msg[d][k][s];
-                    for (int s = 0; s < S; ++s) o[k][s] = msg[d][k][s] & ~missing;
-                }
-                continue;
-            }
-            const auto [x, y] = g.child[d];
-            taxa[d] = taxa[x] + taxa[y];
-            for (int k = 0; k < width; ++k) for (int s = 0; s < S; ++s) o[k][s] = found[(size_t)x * width + k][s] | found[(size_t)y * width + k][s];
-        }
     }
 };
 

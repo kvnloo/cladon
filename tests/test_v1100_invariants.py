@@ -196,47 +196,43 @@ int main() {
     TreeSearch<20> ts(data);
     Tree t = ts.start();
     for (auto& e : t.edges) e.length = 0.1;
-    RatioEngine<20> eng(data);
+    TreeEngine<20> eng(data);
     eng.set(t, m);
     assert(std::isfinite(eng.posterior()));
 
-    using F = RatioEngine<20>::F;
-    constexpr int H = RatioEngine<20>::H;
-    for (float rt : {1e-7f, 1e-6f, 1e-5f}) {
-        int neg = 0; double max_rel = 0.0;
-        for (int s0 = 0; s0 < 20; ++s0) {
-            F raw[20 * H]{}, hat[20 * H]{}, y[20 * H]{}, dy[20 * H]{};
-            for (int h = 0; h < H; ++h) raw[s0 * H + h] = F{} + 1.0f;
-            eng.multiply(hat, eng.Ui.data(), raw);
-            eng.flow(eng, 1.0f, rt, raw, hat, y, dy);
-            double P_ref[400]; m.eig.transition_P((double)rt, P_ref);
-            for (int s1 = 0; s1 < 20; ++s1) {
-                float val = y[s1 * H][0];
-                if (val < 0.0f) neg++;
-                double ref = P_ref[s1 * 20 + s0];
-                if (ref > 1e-12) max_rel = std::max(max_rel, std::abs((double)val - ref) / ref);
-            }
+    using Table = Exponentials<20>;
+    for (double rt : {1e-14, 1e-10, 1e-7, 1e-6, 1e-5, 1e-3, 0.1, 1.0, 30.0}) {
+        const std::vector<Table::At> at = {eng.table.at(rt, std::log2(rt))};
+        eng.table.prepare(at);
+        alignas(64) float P[Table::M];
+        eng.table.read(at[0], 1.0f, P, nullptr);
+        double P_ref[400]; m.eig.transition_P(rt, P_ref);
+        for (int i = 0; i < 20; ++i) for (int j = 0; j < 20; ++j) {
+            const float val = P[i * Table::L + j];
+            assert(val >= 0.0f);
+            const double ref = P_ref[i * 20 + j];
+            if (ref > 1e-12) assert(std::abs((double)val - ref) <= 1e-6 * ref + 1e-15);
         }
-        assert(neg == 0 && max_rel < 1e-2);
     }
 
     auto places = ts.near_places(t, m);
     eng.clear();
-    typename RatioEngine<20>::Pass p;
-    for (auto [d, z] : places) {
-        if (eng.g.src[d ^ 1] < eng.g.n) continue;
-        Route rt_p(eng.g, d, z);
-        eng.add_move(rt_p, {0.1, 0.05, 0.05}, 0.1);
-        p.move.push_back((int)eng.move.size() - 1);
-        if (p.gap.empty() || p.gap.back() != d) p.gap.push_back(d);
+    eng.list((int)places.size(), [&](int k) { return places[k]; });
+    typename TreeEngine<20>::Pass p;
+    for (int k = 0; k < (int)eng.move.size(); ++k) {
+        auto& c = eng.move[k];
+        c.t[0] = 0.1f; c.t[1] = c.t[2] = 0.05f; c.gap = 0.1f;
+        p.move.push_back(k);
+        if (p.gap.empty() || p.gap.back() != c.d) p.gap.push_back(c.d);
     }
-    eng.run(p);
+    assert(p.gap.size() > 2);
+    eng.run(p, false);
     std::vector<float> sbuf(p.move.size() * (size_t)data.p);
     eng.sites(p, sbuf.data());
     auto p_bad = p;
     std::reverse(p_bad.move.begin(), p_bad.move.end());
     bool threw = false;
-    try { eng.run(p_bad); } catch (const std::invalid_argument&) { threw = true; }
+    try { eng.run(p_bad, false); } catch (const std::invalid_argument&) { threw = true; }
     assert(threw);
 
     // L = 4,000,000 sites double parity (< 0.5 LL)
@@ -250,12 +246,12 @@ int main() {
     Model<4> m4; m4.pi = {0.25, 0.25, 0.25, 0.25}; m4.R.fill(1.0); m4.alpha = 1.0; m4.rebuild();
     TreeSearch<4> ts4(d4); Tree t4 = ts4.start(); ts4.fit(t4, m4, -0.1, false);
     double ll0 = log_likelihood(d4, t4, m4);
-    RatioEngine<4> e4(d4); e4.set(t4, m4); e4.posterior();
+    TreeEngine<4> e4(d4); e4.set(t4, m4); e4.posterior();
     int ie = -1;
     for (int e = 0; e < e4.g.E; ++e) if (e4.g.src[2 * e] >= N4 && e4.g.src[2 * e + 1] >= N4) { ie = e; break; }
     auto aa = e4.g.child[2 * ie], bb = e4.g.child[2 * ie + 1];
     e4.swap.push_back({ie, 0, {(float)t4.edges[aa[0]/2].length, (float)t4.edges[aa[1]/2].length, (float)t4.edges[bb[0]/2].length, (float)t4.edges[bb[1]/2].length, (float)t4.edges[ie].length}});
-    typename RatioEngine<4>::Pass p4; p4.swap.push_back(0); e4.run(p4);
+    typename TreeEngine<4>::Pass p4; p4.swap.push_back(0); e4.run(p4, false);
     Rearrangement r0{aa[0], bb[0], (float)t4.edges[aa[0]/2].length, (float)t4.edges[ie].length, (float)t4.edges[bb[0]/2].length, (float)t4.edges[aa[1]/2].length, 0.0, bb[1], (float)t4.edges[bb[1]/2].length};
     Tree t4b = t4; r0.apply(e4.g, t4, t4b, min_branch_len(d4.m)); t4b.rebuild_adj();
     assert(std::abs(p4.s[0].ll - (log_likelihood(d4, t4b, m4) - ll0)) < 0.5);
@@ -336,7 +332,7 @@ using namespace cladon;
 using namespace cladon::pathml;
 
 int main() {
-    using RE = RatioEngine<4>;
+    using RE = TreeEngine<4>::Kernel<Plain>;
     using F = RE::F;
     using I = RE::I;
     for (float x0 : {std::numeric_limits<float>::denorm_min(), std::ldexp(1.0f, -140), std::ldexp(1.0f, -130), std::numeric_limits<float>::min(), 1.0f, 3.5f}) {
@@ -372,7 +368,7 @@ int main() {
     Tree t = ts.start();
     for (auto& e : t.edges) e.length = 1e-8;
     double ll0 = log_likelihood(data, t, m);
-    RatioEngine<20> eng(data);
+    TreeEngine<20> eng(data);
     eng.set(t, m);
     eng.posterior();
     const Graph& g = eng.g;
@@ -380,18 +376,17 @@ int main() {
     for (int d = 0; d < 2 * g.E && d_pick < 0; ++d) {
         if (g.src[d ^ 1] >= N) {
             for (int z = 0; z < 2 * g.E; ++z) {
-                if (z / 2 != d / 2 && z != g.child[d ^ 1][0] && z != g.child[d ^ 1][1]) {
-                    Route rr(g, d, z);
-                    if (!rr.through.empty()) { d_pick = d; z_pick = z; break; }
-                }
+                eng.clear();
+                eng.list(1, [&](int) { return std::array{d, z}; });
+                if (!eng.move.empty() && eng.move[0].len > 1) { d_pick = d; z_pick = eng.move[0].z; break; }
             }
         }
     }
     assert(d_pick >= 0);
-    Route rr(g, d_pick, z_pick);
-    eng.add_move(rr, {1e-8, 1e-8, 1e-8}, 1e-8);
-    typename RatioEngine<20>::Pass p; p.move.push_back(0); p.gap.push_back(d_pick);
-    eng.run(p);
+    for (float& x : eng.move[0].t) x = 1e-8f;
+    eng.move[0].gap = 1e-8f;
+    typename TreeEngine<20>::Pass p; p.move.push_back(0); p.gap.push_back(d_pick);
+    eng.run(p, false);
     Tree t2 = t;
     g.regraft(t, t2, d_pick, z_pick);
     for (auto& e : t2.edges) e.length = 1e-8;
@@ -486,27 +481,27 @@ int main() {
     TreeSearch<4> ts(data);
     Tree t = ts.start();
     for (size_t i = 0; i < t.edges.size(); ++i) t.edges[i].length = 0.08 + 0.03 * (i % 4);
-    RatioEngine<4> eng(data);
+    TreeEngine<4> eng(data);
     eng.set(t, m); eng.posterior();
     const Graph& g = eng.g;
     int d_pick = -1, z_pick = -1;
     for (int d = 0; d < 2 * g.E && d_pick < 0; ++d) {
         if (g.src[d ^ 1] >= N) {
             for (int z = 0; z < 2 * g.E; ++z) {
-                if (z / 2 != d / 2 && z != g.child[d ^ 1][0] && z != g.child[d ^ 1][1]) {
-                    Route rr(g, d, z);
-                    if (!rr.through.empty()) { d_pick = d; z_pick = z; break; }
-                }
+                eng.clear();
+                eng.list(1, [&](int) { return std::array{d, z}; });
+                if (!eng.move.empty() && eng.move[0].len > 1) { d_pick = d; z_pick = eng.move[0].z; break; }
             }
         }
     }
     assert(d_pick >= 0);
     auto eval_gap = [&](double tg) {
-        RatioEngine<4> e2(data); e2.set(t, m); e2.posterior();
-        Route rr(e2.g, d_pick, z_pick);
-        e2.add_move(rr, {0.1, 0.1, 0.1}, tg);
-        typename RatioEngine<4>::Pass p; p.move.push_back(0); p.gap.push_back(d_pick);
-        e2.run(p);
+        TreeEngine<4> e2(data); e2.set(t, m); e2.posterior();
+        e2.list(1, [&](int) { return std::array{d_pick, z_pick}; });
+        for (float& x : e2.move[0].t) x = 0.1f;
+        e2.move[0].gap = (float)tg;
+        typename TreeEngine<4>::Pass p; p.move.push_back(0); p.gap.push_back(d_pick);
+        e2.run(p, false);
         return p.g[0];
     };
     double t0 = 0.15, eps = 1e-4;
@@ -577,24 +572,22 @@ int main() {{
             double u = (double)(nxt() >> 11) * (1.0 / 9007199254740992.0);
             e.length = std::pow(10.0, -10.0 + 3.0 * u);
         }}
-        RatioEngine<20> eng(data);
+        TreeEngine<20> eng(data);
         eng.set(t, m); eng.posterior();
         const Graph& g = eng.g;
-        typename RatioEngine<20>::Pass p;
-        for (int d = 0; d < 2 * g.E; ++d) {{
-            if (g.src[d ^ 1] < N) continue;
-            for (int z = 0; z < 2 * g.E; ++z) {{
-                if (z / 2 == d / 2 || z == g.child[d ^ 1][0] || z == g.child[d ^ 1][1]) continue;
-                Route rr(g, d, z);
-                if (rr.through.empty()) continue;
-                int id = (int)p.move.size(); eng.add_move(rr, {{1e-10, 1e-10, 1e-10}}, 1e-10);
-                p.move.push_back(id);
-                p.gap.push_back(d);
-                break;
-            }}
+        typename TreeEngine<20>::Pass p;
+        std::vector<std::array<int, 2>> all;
+        for (int d = 0; d < 2 * g.E; ++d) if (g.src[d ^ 1] >= N) for (int z = 0; z < g.E; ++z) if (z != d / 2) all.push_back({{d, 2 * z}});
+        eng.list((int)all.size(), [&](int k) {{ return all[k]; }});
+        assert(eng.move.size() > 100);
+        for (int k = 0; k < (int)eng.move.size(); ++k) {{
+            for (float& x : eng.move[k].t) x = 1e-10f;
+            eng.move[k].gap = 1e-10f;
+            p.move.push_back(k);
+            if (p.gap.empty() || p.gap.back() != eng.move[k].d) p.gap.push_back(eng.move[k].d);
         }}
         // Must NEVER throw on -INFINITY impossible proposals!
-        eng.run(p);
+        eng.run(p, false);
         for (const auto& x : p.m) assert(!std::isnan(x.ll) && !(std::isinf(x.ll) && x.ll > 0.0));
         Ascent<3> asc; asc.init({{1e-10, 1e-10, 1e-10}}, 1e-10);
         Info<3> imp; imp.ll = -INFINITY;
@@ -695,9 +688,8 @@ using namespace cladon::pathml;
 int main() {{
     // 0. two_pow upper clamp (120) -> 4.0f * two_pow(125) stays finite!
     {{
-        using RE = RatioEngine<4>;
-        RE::F out;
-        RE::two_pow(RE::I{{}} + 125, out);
+        using RE = TreeEngine<4>::Kernel<Plain>;
+        const auto out = RE::two_pow(RE::I{{}} + 125);
         assert(std::isfinite(4.0f * out[0]));
     }}
     double pi[20] = {{{pi_s}}};

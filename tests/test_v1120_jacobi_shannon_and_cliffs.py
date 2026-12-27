@@ -29,24 +29,21 @@ int main() {
     m.alpha = 100.0;
     m.rebuild();
 
-    std::vector<uint8_t> aln = {0,0,0,1, 0,0,1,0, 0,1,1,1, 1,1,1,0};
-    Data<4> d(4, 4, aln.data());
-    TreeSearch<4> ts(d);
-    Tree t = ts.start();
-    const double bl = 0.0135;
-    for (auto& e : t.edges) e.length = bl;
-    ts.engine.set(t, m);
-
-    RatioEngine<4>::F raw0[4 * RatioEngine<4>::H]{}, hat0[4 * RatioEngine<4>::H]{}, y_flow[4 * RatioEngine<4>::H]{}, dy_flow[4 * RatioEngine<4>::H]{};
-    raw0[0] = RatioEngine<4>::F{} + 1.0f;
-    RatioEngine<4>::multiply(hat0, ts.engine.Ui.data(), raw0);
-    RatioEngine<4>::flow(ts.engine, 1.0f, (float)bl, raw0, hat0, y_flow, dy_flow);
-
-    const double p_same_exact = 0.25 + 0.75 * std::exp((double)ts.engine.min_lam * bl);
-    const double p_diff_exact = 0.25 - 0.25 * std::exp((double)ts.engine.min_lam * bl);
-    const double max_err = std::max(std::fabs((double)y_flow[0][0] - p_same_exact), std::fabs((double)y_flow[RatioEngine<4>::H][0] - p_diff_exact));
-    std::printf("max_err=%.9e\n", max_err);
-    return (max_err <= 5e-7 && std::isfinite((double)dy_flow[0][0])) ? 0 : 2;
+    Exponentials<4> table;
+    table.reset(m.eig);
+    double max_err = 0.0, worst_slope = 0.0;
+    const double lam = *std::min_element(m.eig.evals.begin(), m.eig.evals.end());
+    for (double bl = 1e-9; bl < 100.0; bl *= 1.0037) {
+        const std::vector<Exponentials<4>::At> at = {table.at(bl, std::log2(bl))};
+        table.prepare(at);
+        alignas(64) float P[Exponentials<4>::M], D[Exponentials<4>::M];
+        table.read(at[0], 1.0f, P, D);
+        const double same = 0.25 + 0.75 * std::exp(lam * bl), other = 0.25 - 0.25 * std::exp(lam * bl);
+        max_err = std::max({max_err, std::fabs((double)P[0] - same), std::fabs((double)P[1] - other), std::fabs((double)P[4] - 1.0)});
+        worst_slope = std::max({worst_slope, std::fabs((double)D[0] - 0.75 * lam * std::exp(lam * bl)), std::fabs((double)D[1] + 0.25 * lam * std::exp(lam * bl))});
+    }
+    std::printf("max_err=%.9e slope=%.9e\n", max_err, worst_slope);
+    return (max_err <= 5e-7 && worst_slope <= 1e-4) ? 0 : 2;
 }
 """
     with tempfile.TemporaryDirectory() as td:
@@ -194,7 +191,7 @@ def test_retired_cliffs_absent_and_plan7_dna_1nat_drift():
     nat = os.path.join(src_root, "_native")
     assert "_W_EMB" not in open(os.path.join(src_root, "engine.py")).read()
     assert "0.5 * t_near" not in open(os.path.join(nat, "cladon_native.cpp")).read()
-    assert "0.02f" not in open(os.path.join(nat, "cladon_ratio_engine.hpp")).read()
+    assert "0.02f" not in open(os.path.join(nat, "cladon_tree_engine.hpp")).read()
 
     cl = cladon.Cladon(device="cpp_lite")
     rg = np.random.default_rng(13026)

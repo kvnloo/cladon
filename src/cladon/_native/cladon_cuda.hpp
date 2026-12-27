@@ -1,735 +1,886 @@
 #pragma once
-// CUDA execution of independent site/placement pairs. The model, search,
-// branch fits and ordered reductions are those of the host likelihood engine.
+// Optional CUDA backend for CLADON's TreeEngine<S>.
+// Uses explicit IEEE-754 __fmaf_rn (under --fmad=false --ftz=false --prec-div=true --prec-sqrt=true),
+// exact 9-term log_of, exact 5-op subnormal split, and 4-step half-warp binary-tree reduction matching
+// CPU Plain == AVX2 == AVX-512 bit-for-bit across DNA (S=4) and Protein (S=20).
+
 #include <algorithm>
+#include <array>
 #include <cstddef>
-#include <cmath>
 #include <cstdint>
-#include <cstdlib>
-#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <vector>
 
-#ifndef __CUDACC__
-#include <array>
+namespace cladon {
+namespace pathml {
+namespace device {
 
-namespace cladon::pattern {
-// Equal words on the tips below an oriented edge give equal messages on it.
-// A direction stores either one column per site (implicit identity) or a
-// membership vector followed by the first original site of each class.
-struct Partition {
-    int size = 0;
-    std::uint64_t at = ~std::uint64_t(0);
-    bool direct(int sites) const { return size == sites; }
-};
-
-// Bucket on one child, then refine by the other. A final linear scan makes
-// the numbering independent of the bucket order and of child orientation.
-struct Refine {
-    static int bins(int sites) {
-        // A leaf uses byte symbols; an internal edge uses site indices.
-        return std::max(sites, 1 + int(std::numeric_limits<std::uint8_t>::max()));
-    }
-    std::vector<int> first, next, stamp, label, repr, roots, group;
-    explicit Refine(int sites) : first(bins(sites), -1), next(sites), stamp(bins(sites), -1),
-                                  label(bins(sites)), repr(sites), group(sites) {
-        roots.reserve(sites);
-    }
-    template<class L, class R> int combine(int p, const L* a, const R* b) {
-        roots.clear();
-        for (int j = p - 1; j >= 0; --j) {
-            const int i = a[j];
-            next[j] = first[i];
-            first[i] = j;
-            if (next[j] < 0) roots.push_back(i);
-        }
-        int count = 0;
-        for (int i : roots) {
-            for (int j = first[i]; j >= 0; j = next[j]) {
-                const int k = b[j];
-                if (stamp[k] != i) {
-                    stamp[k] = i;
-                    label[k] = j;
-                    ++count;
-                }
-                group[j] = label[k];
-            }
-        }
-        for (int i : roots) first[i] = -1;
-        for (int j = 0; j < p; ++j) stamp[b[j]] = -1;
-        if (count < p) {
-            int r = 0;
-            for (int j = 0; j < p; ++j) {
-                if (group[j] == j) {
-                    repr[r] = j;
-                    group[j] = r++;
-                } else {
-                    group[j] = group[group[j]];
-                }
-            }
-            if (r != count) throw std::logic_error("site partition lost a class");
-        }
-        return count;
-    }
-};
-
-struct Basis {
-    std::vector<Partition> part, prior;
-    std::vector<int> map, previous;
-    std::vector<std::array<int, 2>> inputs;
-    std::vector<int> source;
-    const std::uint8_t* panel = nullptr;
-    int width = 0, offset = 0, step = 0;
-
-    // The solver owns a fixed immutable Data. Reuse across topologies
-    // concerns only the partition, never branch lengths or fitted messages.
-    template<int S, int W, class Graph>
-    void build(const Graph& g, const std::uint8_t* obs, int stride, int start, int p) {
-        if (p <= 0 || start < 0 || stride - start < p) throw std::logic_error("invalid pattern interval");
-        const bool reuse = panel == obs && step == stride && start == offset && p == width && part.size() == g.src.size();
-        panel = obs;
-        step = stride;
-        offset = start;
-        width = p;
-        prior.swap(part);
-        previous.swap(map);
-        part.assign(g.src.size(), {});
-        map.clear();
-        std::vector<std::uint8_t> same(g.src.size());
-        Refine r(p);
-        for (int d : g.order) {
-            if (g.src[d] < g.n) {
-                same[d] = reuse && source[d] == g.src[d];
-                continue;
-            }
-            if (g.src[d ^ 1] < g.n) continue;
-            const auto [i, j] = g.child[d];
-            const int a = g.src[i], b = g.src[j];
-            auto& row = part[d];
-            const Partition before = reuse ? prior[d] : Partition{};
-            // A parent can only have more classes than either child, so
-            // saving space here is impossible if a child used direct sites.
-            if (part[i].direct(p) || part[j].direct(p)) {
-                row.size = p;
-                same[d] = before.direct(p);
-                continue;
-            }
-            if (before.size && same[i] && same[j] &&
-                ((inputs[d][0] == i && inputs[d][1] == j) || (inputs[d][0] == j && inputs[d][1] == i))) {
-                row.size = before.size;
-                if (row.size < p) {
-                    row.at = map.size();
-                    const auto from = previous.begin() + before.at;
-                    map.insert(map.end(), from, from + p + row.size);
-                }
-                same[d] = true;
-                continue;
-            }
-            int u;
-            if (a < g.n) {
-                const auto* left = obs + (size_t)a * stride + start;
-                if (b < g.n) u = r.combine(p, left, obs + (size_t)b * stride + start);
-                else u = r.combine(p, left, map.data() + part[j].at);
-            } else {
-                const auto* left = map.data() + part[i].at;
-                if (b < g.n) u = r.combine(p, left, obs + (size_t)b * stride + start);
-                else u = r.combine(p, left, map.data() + part[j].at);
-            }
-            // Charge both the membership map and the representative sites.
-            auto slots = [](int k) { return size_t(1 + (k - 1) / W) * W * 4 * (S + 1); };
-            if (slots(u) * sizeof(float) + (size_t(p) + u) * sizeof(int) >= slots(p) * sizeof(float)) u = p;
-            row.size = u;
-            same[d] = (before.size == u);
-            if (u < p) {
-                row.at = map.size();
-                if (same[d]) same[d] = std::equal(r.group.begin(), r.group.begin() + p, previous.begin() + before.at);
-                map.insert(map.end(), r.group.begin(), r.group.begin() + p);
-                map.insert(map.end(), r.repr.begin(), r.repr.begin() + u);
-            }
-        }
-        inputs = g.child;
-        source = g.src;
-    }
-};
-} // namespace cladon::pattern
-#endif
-
-namespace cladon::pathml::device {
-
-inline constexpr int THREADS = 128;
-
-// Absence of compatible hardware or space is distinct from a failed fit.
 struct Unavailable : std::runtime_error { using std::runtime_error::runtime_error; };
-struct NoMemory : Unavailable { using Unavailable::Unavailable; };
 
-size_t available_bytes();
-
-void* pin(size_t bytes);
-void unpin(void* p) noexcept;
 void* allocate(size_t bytes);
 void release(void* p) noexcept;
-void upload(void* to, const void* from, size_t bytes);
-void download(void* to, const void* from, size_t bytes);
+void copy_to_device(void* dst, const void* src, size_t bytes);
+void copy_to_host(void* dst, const void* src, size_t bytes);
+void zero_device(void* dst, size_t bytes);
+void sync();
+void check(int code);
+size_t free_memory();
 
-// One device reservation at a time. Slices never own storage and may
-// not grow: a layout error is a logic fault, not a reason to retry on CPU.
-struct Storage {
-    std::byte* ptr = nullptr;
-    Storage() = default;
-    Storage(const Storage&) = delete;
-    Storage& operator=(const Storage&) = delete;
-    size_t bytes = 0;
-    void discard() {
-        release(ptr);
-        ptr = nullptr;
-        bytes = 0;
-    }
-    ~Storage() { discard(); }
-};
 template<class T> struct Buffer {
-    T* ptr = nullptr;
+    T* data = nullptr;
     size_t capacity = 0;
-    T* reserve(size_t n) const {
-        if (n > capacity) throw std::logic_error("tree workspace overrun");
-        return ptr;
-    }
-    T* copy(const T* src, size_t n) const {
-        if (n) upload(reserve(n), src, n * sizeof(T));
-        return ptr;
-    }
-};
-struct Layout {
-    std::byte* base;
-    size_t bytes = 0;
-    template<class T> void add(Buffer<T>& dst, size_t n) {
-        bytes = (bytes + alignof(T) - 1) / alignof(T) * alignof(T);
-        if (base) dst = {reinterpret_cast<T*>(base + bytes), n};
-        bytes += n * sizeof(T);
-    }
-};
 
-struct Arc {
-    int a, b, source, slot, length, pitch;
-    std::uint64_t position, labels;
-};
-struct Step { int edge, side; };
-struct Placement { int d, z, path, depth, gap_id; float t[3], gap; };
-struct Exchange { int edge, dir[4], perm[4]; float t[5]; };
-
-template<int S> struct Model {
-    static constexpr int MS = S * (S + 1);
-    float pi[S], exit[S], rates[4], min_lam, lambda[S], U[MS], inv[MS], Q[MS];
-};
-template<int S> struct View {
-    int n, e, p, pitch, stride;
-    const Arc* arcs;
-    const int* labels;
-    const uint8_t* tips;
-    const float *transitions, *posterior;
-    const Model<S>* model;
-    float *message, *terminals;
+    Buffer() = default;
+    ~Buffer() { release(data); }
+    Buffer(const Buffer&) = delete;
+    Buffer& operator=(const Buffer&) = delete;
+    Buffer(Buffer&& o) noexcept : data(o.data), capacity(o.capacity) { o.data = nullptr; o.capacity = 0; }
+    Buffer& operator=(Buffer&& o) noexcept {
+        if (this != &o) { release(data); data = o.data; capacity = o.capacity; o.data = nullptr; o.capacity = 0; }
+        return *this;
+    }
+    T* reserve(size_t n) {
+        if (n > capacity) {
+            if (n > std::numeric_limits<size_t>::max() / sizeof(T)) throw Unavailable("device allocation size overflow");
+            T* fresh = static_cast<T*>(allocate(n * sizeof(T)));
+            release(data);
+            data = fresh;
+            capacity = n;
+        }
+        return data;
+    }
+    T* copy(const T* src, size_t n) {
+        T* dst = reserve(n);
+        if (n) copy_to_device(dst, src, n * sizeof(T));
+        return dst;
+    }
+    T* copy(const std::vector<T>& v) { return copy(v.data(), v.size()); }
+    void zero(size_t n) {
+        T* dst = reserve(n);
+        if (n) zero_device(dst, n * sizeof(T));
+    }
+    void clear() noexcept { release(data); data = nullptr; capacity = 0; }
 };
 
-template<int S> void root(View<S>, const int*, int*, float*);
-template<int S> void terminal_columns(View<S>);
-template<int S> void slopes(View<S>, const int*, bool, double*, size_t, double*, bool);
-template<int S> void sweep(View<S>, const int* order, int count);
-template<int S> void moves(View<S>, int count, const Placement*, const Step*, float* out, float* gaps);
-template<int S> void swaps(View<S>, int count, const Exchange*, float* out, bool scores);
+struct CuAt { int node; float off; };
+struct CuInput { int tip, f0, f1, branch; };
 
-template<class Count> void resample(const Count*, const float*, float*, int, int, int, int, int);
-
-template<int D> void gradients(int, int, int, const int*, const float*, float*, double*, double*, bool);
-
-#ifndef __CUDACC__
-template<class T> struct Pinned {
-    T* ptr = nullptr;
-    size_t space = 0;
-    Pinned() = default;
-    Pinned(const Pinned&) = delete;
-    Pinned& operator=(const Pinned&) = delete;
-    ~Pinned() { unpin(ptr); }
-    void resize(size_t n) {
-        if (n <= space) return;
-        unpin(ptr);
-        ptr = nullptr;
-        space = 0;
-        ptr = static_cast<T*>(pin(n * sizeof(T)));
-        space = n;
-    }
-    T* data() const { return ptr; }
+struct CuMove {
+    int d_pos, a_pos, b_pos, z_pos;
+    int way00_pos, far0_pos, far1_pos, way11_pos;
+    int first_br, path_off, len, share, gap_idx, out_idx;
+    float t0, t1, t2;
+    uint8_t fresh;
+    CuAt at[16]; // [slot 0..3][rate 0..3]
 };
 
-template<int S> struct Backend {
-    View<S> v{};
-    Buffer<Model<S>> parameters;
-    Buffer<Arc> arcs;
-    Buffer<int> order, keys;
-    Buffer<uint8_t> states;
-    Buffer<float> matrix, prob, messages, terminal, output;
-    Buffer<Step> path;
-    Buffer<Placement> placements;
-    Buffer<Exchange> exchanges;
-    std::vector<int> level;
-    bool structure = false, ready = false;
+struct CuSwap {
+    int e_pos, e_branch, which, out_idx;
+    int in_pos[4];
+    uint8_t fresh;
+    CuAt at[20]; // [arm 0..4][rate 0..3]
+};
 
-    // Limit a packed host transfer, not a fit, in units of floats. A
-    // single longer row or path is always accommodated in its entirety.
-    static constexpr size_t buffer = size_t(1) << 24;
-    size_t transfer = 0;
-    int blocks = 0, offset = -1;
-    Storage storage;
-    size_t grid = 0, classes = 0, indices = 0;
-    bool paged = false;
-    Buffer<double> slope_part, slope_sum;
-    Buffer<float> rate_prob, sampled;
+struct CuGroup { int from, to; };
 
-    // The n terminal directions entering the tree have only S+1 possible
-    // inputs. The n other terminal messages are never inputs to a parent.
-    // An unrooted binary tree has n-3 remaining, internal, edges.
-    static size_t retained(int n) {
-        if (n < 3) throw std::logic_error("tree plan requires at least three tips");
-        return size_t(n - 3) * 2;
+struct CuEdge {
+    int tip;       // >=0 if tip edge, else -1
+    int own_pos;   // pos[order[i]], or -1 when i==E-1 && place[E].tip >= 0
+    int in0, in1;  // pos[child[order[i]][0..1]] when tip < 0
+    int bey_tip;   // place[E].tip when i==E-1 && place[E].tip >= 0, else -1
+    int bey0, bey1;// pos[child[order[i]^1][0..1]] when bey_tip < 0
+    CuAt at[4];    // branch[r * E + i] for tip derivative D
+};
+
+template<int S> struct LaunchCtx {
+    int n_taxa, n_blocks, b0, span, pitch, E, n_inputs, table_nodes;
+    const uint8_t* tips;         // [n_blocks * n_taxa * 16]
+    const float* count;          // [n_blocks * 16]
+    const float* post;           // [n_blocks * 4 * 16]
+    const uint8_t* mask;         // [n_blocks]
+    const float* table;          // [table_nodes * 3 * M]
+    const float* P;              // [4 * E * M]
+    const float* flux;           // [5 * M]
+    const float* leave;          // [5 * S]
+    const float* pi;             // [S]
+    const float* rate;           // [4]
+    const CuInput* input;        // [n_inputs]
+    float* msg_f;                // [n_inputs * S * pitch]
+    int root_down;               // >=0 during whole() down pass when place[E].tip >= 0 (CPU-preserving root gap!)
+    int32_t* msg_e;              // [n_inputs * pitch]
+};
+
+template<int S> void launch_sweep_level(const LaunchCtx<S>& ctx, int r, const int* level_nodes, int count, bool ignore_mask = false);
+
+template<int S, bool FIRST, bool SLOPES>
+void launch_regrafts(
+    const LaunchCtx<S>& ctx, int r,
+    const CuGroup* groups, int n_groups,
+    const CuMove* moves, const int* way_br, const int* way_side,
+    float* ref_f, int32_t* ref_e, int max_depth,
+    float* site_out, float* gap_out
+);
+
+template<int S, bool FIRST, bool SLOPES>
+void launch_interchanges(
+    const LaunchCtx<S>& ctx, int r,
+    const CuGroup* groups, int n_groups,
+    const CuSwap* swaps,
+    float* site_out
+);
+
+template<int D>
+void launch_close_blocks(const float* site_vals, const float* count_at_b0, int span, int n_cands, float* sums_out);
+
+void launch_logs(float* site_vals, int pitch, int n_cands);
+
+template<int S>
+void launch_root_like(const LaunchCtx<S>& ctx, int r, const CuEdge& root_e, float* like_out, int32_t* shift_out);
+
+template<int S>
+void launch_down_eval(const LaunchCtx<S>& ctx, int r, const CuEdge* edges, int E, float* slope_out, float* joint_out);
+
+template<int S>
+void launch_bare(const LaunchCtx<S>& ctx, int r, const int* e_pos, const int* in_pos4, int n_edges, float* site_out);
+
+void launch_bare_finish(const float* site_in, int pitch, int n_edges, float* out_vals);
+
+void launch_resample_sum(
+    const float* x, int P, int first, int size, int rows,
+    const int* place, const uint8_t* rare, const int* freq,
+    int width, int draws, bool accumulate, float* y
+);
+
+void launch_reduce_close_f64(const float* sums, int span, int n_cands, int n_fields, double* out);
+
+void launch_reduce_whole_f64(const float* in, int span, int E, int stride, int r, int acc_span, double* out);
+
+// Host-side CUDA manager owned by TreeEngine<S>.
+template<int S> struct Device {
+    static constexpr int W = 16, RATES = 4, L = S + 1, M = (S * L + 15) / 16 * 16;
+
+    Buffer<uint8_t> d_tips, d_mask;
+    Buffer<float> d_count, d_post, d_table, d_P, d_flux, d_leave, d_pi, d_rate;
+    Buffer<CuInput> d_input;
+    Buffer<int> d_level_nodes;
+    std::vector<int> level_off;
+
+    Buffer<float> d_msg_f, d_ref_f, d_site, d_gap_site, d_sums;
+    Buffer<int32_t> d_msg_e, d_ref_e;
+    Buffer<CuGroup> dbmg[2], dbsg[2];
+    Buffer<CuMove> dbm[2];
+    Buffer<CuSwap> dbs[2];
+    Buffer<int> dbwbr[2], dbwside[2];
+    Buffer<CuEdge> d_edges;
+    Buffer<float> d_like, d_slope, d_joint, d_bare_out, d_rx, d_ry;
+    Buffer<int> d_rfreq;
+    Buffer<double> d_sums_f64, d_slope_f64, d_joint_f64;
+    Buffer<int32_t> d_shift;
+    Buffer<int> d_bare_ep, d_bare_in4, d_rplace;
+    Buffer<uint8_t> d_rrare;
+    const void* cached_resamp_ptr = nullptr;
+    int cached_resamp_from = -1;
+
+    uint64_t uploaded_sites_ver = 0;
+    uint64_t uploaded_tree_ver = 0;
+    uint64_t uploaded_post_ver = 0;
+    uint64_t uploaded_table_ver = 0;
+    int uploaded_n_inputs = 0;
+
+    // Sweep cache: when all 4 rates fit in VRAM for (b0, span), reuse swept messages across Newton iterations & sites()!
+    uint64_t swept_tree_ver = 0, swept_sites_ver = 0, swept_post_ver = 0;
+    int swept_b0 = -1, swept_span = -1, swept_root = -1;
+    unsigned swept_mask = 0;
+    bool cache_all_rates = false;
+
+    void clear_scratch() noexcept {
+        d_msg_f.clear(); d_msg_e.clear();
+        d_ref_f.clear(); d_ref_e.clear();
+        d_site.clear(); d_gap_site.clear(); d_sums.clear();
+        d_slope.clear(); d_joint.clear(); d_bare_out.clear();
+        d_sums_f64.clear(); d_slope_f64.clear(); d_joint_f64.clear();
+        d_rx.clear(); d_ry.clear(); d_rfreq.clear(); d_rrare.clear(); d_rplace.clear();
+        cached_resamp_ptr = nullptr; cached_resamp_from = -1;
+        swept_b0 = -1; swept_span = -1; swept_root = -1; swept_mask = 0; cache_all_rates = false;
     }
 
-    // Count (base == nullptr) or lay out (base != nullptr) the very same
-    // spans. Bounds on the launch grids also bound E * pitch. T only sets
-    // the size of a transfer: one proposal, route and draw row fit at T=0.
-    template<class Q> size_t layout(const Q& q, size_t B, size_t T, std::byte* base = nullptr) {
-        const size_t E = 2 * (size_t)q.data.n - 3, pitch = B * Q::W;
-        Layout store{base};
-        store.add(parameters, 1);
-        store.add(arcs, 2 * E);
-        store.add(order, retained(q.data.n));
-        store.add(inward, E);
-        store.add(matrix, 4 * E * Model<S>::MS);
-        store.add(states, pitch * q.data.n);
-        store.add(counts, pitch);
-        store.add(terminal, (size_t)4 * q.data.n * (S + 1) * (S + 1));
-        store.add(keys, indices);
-        store.add(messages, 4 * (classes ? classes : retained(q.data.n) * pitch) * (S + 1));
-        store.add(prob, 4 * pitch);
-
-        // Fitting, evaluating proposals, and resampling are disjoint
-        // phases. Only the fit totals must survive the next root pass.
-        Layout fit = store, score = store, draw = store;
-        const size_t fields = E * 4 * (S == 4 ? S * S : 2);
-        fit.add(slope_sum, fields);
-        Layout root = fit;
-        root.add(exponents, 4 * pitch);
-        root.add(rate_prob, 4 * pitch);
-        fit.add(slope_part, B * (S == 4 ? S * S : 2));
-
-        // One likelihood plus at most five derivatives. Closing an
-        // interchange needs five first and 15 second moments per row.
-        constexpr size_t D = 5, stats = D + D * (D + 1) / 2;
-        const size_t rows = std::max<size_t>(1, T / pitch);
-        const size_t k = std::max<size_t>(1, T / ((D + 1) * pitch));
-        score.add(output, std::max(T, (D + 1) * pitch));
-        // Inputs to a placement/exchange and the closing statistics
-        // never coexist. The output survives both in the same stream.
-        Layout exchange = score, move = score;
-        score.add(ratios, k * pitch);
-        score.add(totals, k * stats);
-        score.add(partial, k * stats * B);
-        exchange.add(exchanges, rows);
-        move.add(placements, rows);
-        move.add(path, std::max(E + 1, T * sizeof(float) / sizeof(Step)));
-
-        const size_t n = std::max<size_t>(Q::draws, T);
-        // The table has len by draws entries; input and output share
-        // the row count. Independent square capacities overcount them.
-        const size_t length = std::min(size_t(q.data.p), n / Q::draws);
-        draw.add(sampled, std::min(n, length * (n / Q::draws)));
-        draw.add(votes, n);
-        draw.add(sample, length * Q::draws * sizeof(float));
-        // Sum successive 16-site blocks of a row in the specified order.
-        // Only complete, independent rows are divided over launches, using
-        // the same storage as placement scoring and resampling.
-        const size_t bytes = std::max({fit.bytes, root.bytes, score.bytes, exchange.bytes, move.bytes, draw.bytes});
-        if (base) {
-            Layout workspace = store;
-            workspace.add(slope_sum, fields);
-            workspace.add(slope_part, (bytes - workspace.bytes) / sizeof(double));
+    template<class Engine>
+    void sync_static(const Engine& q) {
+        if (uploaded_sites_ver != q.sites_ver) {
+            d_tips.copy(q.tips.data(), q.tips.size());
+            d_count.copy(q.count.data(), q.count.size());
+            uploaded_sites_ver = q.sites_ver;
         }
-        return bytes;
-    }
-
-
-    template<class Q> void check_extent(const Q& q) {
-        constexpr size_t W = Q::W, limit = std::numeric_limits<int>::max();
-        static_assert(W == 16 && sizeof(typename Q::Weights) == 4 * W * sizeof(float));
-        const size_t E = 2 * (size_t)q.data.n - 3;
-        if (E > limit / 4 / (S == 4 ? S * S : 2)) throw Unavailable("tree grid exceeds index range");
-        grid = std::min(limit / W / (S + 1), limit / 8 / E);
-        if (layout(q, 1, 0) > available_bytes()) throw Unavailable("one tree block does not fit");
-        blocks = q.blocks();
-    }
-
-    // Allocate for the ordinary transfer demand of a whole visit. A
-    // smaller matrix changes the visit count, never the throughput of
-    // the unrelated bootstrap workload.
-    template<class Q> size_t demand(const Q& q, size_t count) const {
-        const size_t width = count * Q::W, E = 2 * (size_t)q.data.n - 3;
-        return std::min(buffer, std::max({2 * E * width, 2 * E * Q::draws, width * Q::draws}));
-    }
-    template<class Q> bool reserve(const Q& q, size_t count) {
-        blocks = (int)count;
-        const size_t want = demand(q, count);
-        transfer = want;
-        const size_t bytes = layout(q, count, transfer);
-        if (bytes > storage.bytes && storage.ptr) storage.discard();
-        const size_t room = storage.ptr ? storage.bytes : available_bytes();
-        if (bytes > room) return false;
-        if (!storage.ptr) {
-            try {
-                storage.ptr = static_cast<std::byte*>(allocate(bytes));
-                storage.bytes = bytes;
-            } catch (const NoMemory&) {
-                return false;
-            }
+        if (uploaded_post_ver != q.post_ver) {
+            d_post.copy(q.weight.get(), (size_t)q.blocks() * RATES * W);
+            d_mask.copy(q.mask);
+            uploaded_post_ver = q.post_ver;
         }
-        layout(q, count, transfer, storage.ptr);
-        return true;
-    }
-
-    // The device representation survives all parameter changes. On a
-    // topology change only the inputs to changed partitions need work.
-    ::cladon::pattern::Basis code;
-    template<class Q> void arrange(const Q& q) {
-        if (paged) return;
-        const size_t count = q.blocks(), K = retained(q.data.n);
-        offset = -1;
-        classes = indices = 0;
-        if (count <= grid) {
-            const size_t first = size_t(Q::W)*4*(S+1);
-            classes = K * Q::W;
-            const size_t lower = K * std::min((count-1)*first, size_t(q.data.p)+1);
-            const size_t room = storage.bytes + available_bytes();
-            if (layout(q,count,demand(q,count)) + lower * sizeof(int) <= room) {
-                code.template build<S,Q::W>(q.g,q.data.obs.data(),q.data.p,0,q.data.p);
-                classes = 0;
-                for (const auto& row : code.part) if (row.size) classes += (size_t)(1+(row.size-1)/Q::W)*Q::W;
-                indices = code.map.size();
-                if (reserve(q,count)) return;
-            }
-        }
-        // Compression cannot support the full tree. Try distinct balanced
-        // direct pages in order of increasing visits. End with one physical
-        // block (or the full panel when shorter), not a single draw cell.
-        code = {};
-        classes = indices = 0;
-        storage.discard();
-        static_assert(THREADS % Q::W == 0);
-        const size_t floor = std::min({count,grid,size_t(THREADS / Q::W)});
-        for (size_t visits = 1 + (count - 1) / grid;;) {
-            const size_t width = std::max(floor, 1 + (count - 1) / visits);
-            if (reserve(q,width)) break;
-            if (width == floor) throw NoMemory("one full tree launch cannot be allocated");
-            visits = 1 + (count - 1) / (width - 1);
-        }
-        paged = true;
-    }
-    template<class Q> void prepare(const Q& q, int start) {
-        if (ready && offset == start) return;
-        const bool change = !ready;
-        if (!structure) {
-            if (start) throw std::logic_error("tree layout changed inside pass");
-            arrange(q);
-        }
-        if (start != offset) {
-            const int width = std::min(blocks * Q::W, q.data.p - start);
-            const size_t pitch = (1 + (width - 1) / Q::W) * Q::W;
-            v.tips = states.copy(q.tips.data() + (size_t)q.data.n * start, pitch * q.data.n);
-            counts.copy(q.data.weight.data() + start, width);
-        }
-        offset = start;
-        const int E = q.g.E;
-        v.stride = q.data.p;
-        v.p = std::min(v.stride - start, blocks * Q::W);
-        v.pitch = (1 + (v.p - 1) / Q::W) * Q::W;
-        if (!structure) {
-            v.n = q.data.n;
-            v.e = E;
-            const int width = blocks * Q::W;
-            size_t kept = 0, next = 0;
-            v.labels = keys.copy(code.map.data(), code.map.size());
-            std::vector<Arc> records(2 * E);
-            std::vector<int> height(2 * E), visit(retained(v.n));
-            level.assign(1, 0);
-            for (int d : q.order) {
-                const auto [a, b] = q.g.child[d];
-                const int u = q.g.src[d];
-                auto& row = records[d];
-                row = {a, b, u, q.slot[d / 2], 0, 0, 0, ~std::uint64_t(0)};
-                if (u < v.n || q.g.src[d ^ 1] < v.n) continue;
-                height[d] = std::max(height[a], height[b]);
-                ++kept;
-                row.length = paged ? width : code.part[d].size;
-                if (row.length <= 0) throw std::logic_error("empty interior direction");
-                if (!paged) row.labels = code.part[d].at;
-                row.pitch = (1 + (row.length - 1) / Q::W) * Q::W;
-                row.position = next;
-                next += (size_t)4 * (S + 1) * row.pitch;
-                ++height[d];
-                if ((int)level.size() <= height[d]) level.resize(height[d] + 1);
-                ++level[height[d]];
-            }
-            if (kept != visit.size() || next != messages.capacity) throw std::logic_error("inconsistent interior edges");
-            for (size_t i = 1; i < level.size(); ++i) level[i] += level[i - 1];
-            auto cursor = level;
-            for (int d : q.order) if (records[d].length) visit[cursor[height[d] - 1]++] = d;
-            v.arcs = arcs.copy(records.data(), records.size());
-            order.copy(visit.data(), visit.size());
-            inward.copy(q.order.data(), E);
-            structure = true;
-        }
-        if (change) {
-            Model<S> m;
-            std::copy_n(q.pi, S, m.pi);
-            std::copy_n(q.exit, S, m.exit);
-            std::copy_n(q.rate, 4, m.rates);
-            m.min_lam = q.min_lam;
-            for (int i = 0; i < S; ++i) m.lambda[i] = q.lam[i / 8][i % 8];
-            std::copy_n(q.U.data(), m.MS, m.U);
-            std::copy_n(q.Ui.data(), m.MS, m.inv);
-            std::copy_n(q.Q.data(), m.MS, m.Q);
-            v.model = parameters.copy(&m, 1);
-            v.transitions = matrix.copy(q.P.data(), q.P.size());
-            v.terminals = terminal.reserve((size_t)4 * v.n * (S + 1) * (S + 1));
-            terminal_columns(v);
-        }
-        v.message = messages.ptr;
-        for (size_t i = 1; i < level.size(); ++i) sweep(v, order.ptr + level[i - 1], level[i] - level[i - 1]);
-        ready = true;
-    }
-
-    Buffer<float> votes;
-    Buffer<uint8_t> sample;
-    template<class Count> void resampled(const std::vector<Count>& table, const std::vector<float>& x, std::vector<float>& dst,
-                                         int p, int draws, int from, int size) {
-        const int rows = (int)(x.size() / p);
-        if (!rows) return;
-        static_assert(sizeof(Count) <= sizeof(float));
-        const size_t cells = votes.capacity;
-        if (cells < (size_t)draws) throw std::logic_error("missing space for draw row");
-        // Bound all three rectangles. Each host row is contiguous after
-        // packing, and its next window starts with the previous exact sum.
-        for (int i = 0; i < size;) {
-            const int len = std::min(size - i, (int)(cells / draws));
-            sample.copy(reinterpret_cast<const uint8_t*>(table.data() + (size_t)i * draws), (size_t)len * draws * sizeof(Count));
-            const int start = from + i;
-            const int batch = (int)(cells / std::max(len, draws));
-            for (int k = 0; k < rows;) {
-                const int n = std::min(rows - k, batch);
-                const float* input = x.data() + (size_t)k * p + start;
-                if (len != p) {
-                    likelihood.resize((size_t)n * len);
-                    for (int j = 0; j < n; ++j)
-                        std::copy_n(input + (size_t)j * p, len, likelihood.data() + (size_t)j * len);
-                    input = likelihood.data();
+        if (uploaded_tree_ver != q.tree_ver) {
+            const int nin = (int)q.input.size();
+            std::vector<CuInput> h_in(nin);
+            std::vector<int> dep(nin, 0);
+            int max_dep = 0;
+            for (int k = 0; k < nin; ++k) {
+                const auto& v = q.input[k];
+                h_in[k] = {v.tip, v.from[0], v.from[1], v.branch};
+                if (v.tip < 0) {
+                    dep[k] = 1 + std::max(dep[v.from[0]], dep[v.from[1]]);
+                    if (dep[k] > max_dep) max_dep = dep[k];
                 }
-                sampled.copy(input, (size_t)n * len);
-                float* y = dst.data() + (size_t)k * draws;
-                const size_t count = (size_t)n * draws;
-                if (start) votes.copy(y, count);
-                else votes.reserve(count);
-                resample(reinterpret_cast<const Count*>(sample.ptr), sampled.ptr, votes.ptr, n, draws, len, start, len);
-                download(y, votes.ptr, count * sizeof(float));
-                k += n;
             }
-            i += len;
+            std::vector<int> cnt(max_dep + 1, 0);
+            for (int d : dep) ++cnt[d];
+            level_off.assign(max_dep + 2, 0);
+            for (int d = 0; d <= max_dep; ++d) level_off[d + 1] = level_off[d] + cnt[d];
+            std::vector<int> h_nodes(nin), cur(level_off.begin(), level_off.begin() + max_dep + 1);
+            for (int k = 0; k < nin; ++k) h_nodes[cur[dep[k]]++] = k;
+            d_input.copy(h_in);
+            d_level_nodes.copy(h_nodes);
+            d_P.copy(q.P.get(), (size_t)q.g.E * RATES * M);
+            d_flux.copy(q.flux.get(), (size_t)(RATES + 1) * M);
+            d_leave.copy(q.leave, (size_t)(RATES + 1) * S);
+            d_pi.copy(q.pi, S);
+            d_rate.copy(q.rate, RATES);
+            uploaded_n_inputs = nin;
+            uploaded_tree_ver = q.tree_ver;
+        }
+        // Upload exponential table whenever model reset or new node was materialized
+        if (uploaded_table_ver != q.table.version || d_table.capacity < (size_t)q.table.nodes * 3 * M) {
+            d_table.copy(q.table.table.get(), (size_t)q.table.nodes * 3 * M);
+            uploaded_table_ver = q.table.version;
         }
     }
 
-    Buffer<int> inward, counts, exponents;
-    Buffer<double> partial, totals;
-    std::vector<float> likelihood;
-    std::vector<int> shift;
-    std::vector<double> sums;
+    template<class Engine>
+    int choose_span(const Engine& q, size_t site_floats_per_block, size_t ref_floats_per_block, size_t sum_floats_per_block) {
+        const int nb = q.blocks();
+        const size_t msg_per_block = (size_t)q.input.size() * (size_t)(S + 1) * W * sizeof(float);
+        const size_t per_block = msg_per_block + (site_floats_per_block + ref_floats_per_block + sum_floats_per_block) * sizeof(float);
+        const size_t avail = free_memory();
+        const size_t existing = (d_msg_f.capacity + d_msg_e.capacity + d_ref_f.capacity + d_ref_e.capacity +
+                                 d_site.capacity + d_gap_site.capacity + d_sums.capacity) * sizeof(float);
+        const size_t budget = std::max<size_t>(avail * 6 / 10 + existing * 8 / 10, 64ULL << 20);
+        int span = (per_block == 0) ? nb : (int)std::min<size_t>((size_t)nb, budget / per_block);
+        if (span < 1) {
+            clear_scratch();
+            const size_t avail2 = free_memory();
+            if (per_block > avail2 * 85 / 100) throw Unavailable("CUDA VRAM insufficient for single site block");
+            span = 1;
+        }
+        return span;
+    }
 
-    template<class Q> double posterior(Q& q, bool stats = false, bool joint = false) {
+    template<class Engine>
+    LaunchCtx<S> make_ctx(const Engine& q, int b0, int span, int r_slot = 0, int root_down = -1) const {
+        const size_t pitch = (size_t)span * W;
+        const size_t msg_f_stride = (size_t)q.input.size() * S * pitch;
+        const size_t msg_e_stride = (size_t)q.input.size() * pitch;
+        return LaunchCtx<S>{
+            q.data.n, q.blocks(), b0, span, (int)pitch, q.g.E, (int)q.input.size(), q.table.nodes,
+            d_tips.data, d_count.data, d_post.data, d_mask.data,
+            d_table.data, d_P.data, d_flux.data, d_leave.data, d_pi.data, d_rate.data,
+            d_input.data, d_msg_f.data + (size_t)r_slot * msg_f_stride, root_down, d_msg_e.data + (size_t)r_slot * msg_e_stride
+        };
+    }
+
+    template<class Engine>
+    void ensure_swept(const Engine& q, int b0, int cur_span, unsigned window_mask, int root_down = -1) {
+        const size_t cur_pitch = (size_t)cur_span * W;
+        const size_t one_rate_bytes = (size_t)q.input.size() * (size_t)(S + 1) * cur_pitch * sizeof(float);
+        const bool same_key = (swept_tree_ver == q.tree_ver && swept_sites_ver == q.sites_ver &&
+                               swept_post_ver == q.post_ver && swept_b0 == b0 && swept_span == cur_span && swept_root == root_down);
+        if (same_key && cache_all_rates && (window_mask & ~swept_mask) == 0u) return;
+        const size_t existing_msg = (d_msg_f.capacity + d_msg_e.capacity) * sizeof(float);
+        const bool can_cache4 = (4 * one_rate_bytes <= (free_memory() + existing_msg) * 55 / 100);
+        if (can_cache4) {
+            d_msg_f.reserve((size_t)RATES * q.input.size() * S * cur_pitch);
+            d_msg_e.reserve((size_t)RATES * q.input.size() * cur_pitch);
+            if (!same_key || !cache_all_rates) swept_mask = 0;
+            for (int r = 0; r < RATES; ++r) {
+                if (!((window_mask >> r) & 1u) || ((swept_mask >> r) & 1u)) continue;
+                const auto ctx = make_ctx(q, b0, cur_span, r, root_down);
+                for (size_t lv = 0; lv + 1 < level_off.size(); ++lv) {
+                    const int cnt = level_off[lv + 1] - level_off[lv];
+                    if (cnt > 0) launch_sweep_level<S>(ctx, r, d_level_nodes.data + level_off[lv], cnt, /*ignore_mask=*/true);
+                }
+                swept_mask |= (1u << r);
+            }
+            cache_all_rates = true;
+            swept_tree_ver = q.tree_ver; swept_sites_ver = q.sites_ver; swept_post_ver = q.post_ver;
+            swept_b0 = b0; swept_span = cur_span; swept_root = root_down;
+        } else {
+            cache_all_rates = false;
+            swept_mask = 0;
+            d_msg_f.reserve((size_t)q.input.size() * S * cur_pitch);
+            d_msg_e.reserve((size_t)q.input.size() * cur_pitch);
+        }
+    }
+
+    template<class Engine, class Part>
+    void pack_part(
+        const Engine& q, const Part& part,
+        std::vector<CuMove>& hm, std::vector<CuGroup>& hmg, std::vector<int>& h_wbr, std::vector<int>& h_wside,
+        std::vector<CuSwap>& hs, std::vector<CuGroup>& hsg, int& max_depth
+    ) const {
+        hm.clear(); hmg.clear(); h_wbr.clear(); h_wside.clear();
+        hs.clear(); hsg.clear();
+        max_depth = 1;
+        for (size_t k = 0; k < part.move.size(); ++k) {
+            const auto& c = part.move[k];
+            const auto& m = q.move[c.id];
+            const auto* way = q.steps.data() + m.path;
+            max_depth = std::max(max_depth, m.len);
+            if (c.fresh) hmg.push_back({(int)k, (int)k + 1});
+            else hmg.back().to = (int)k + 1;
+            CuMove cm{};
+            cm.d_pos = q.pos[m.d]; cm.a_pos = q.pos[m.a]; cm.b_pos = q.pos[m.b]; cm.z_pos = q.pos[m.z];
+            cm.way00_pos = q.pos[way[0][0]];
+            cm.far0_pos = -1; cm.far1_pos = -1;
+            if (c.gap >= 0) {
+                const auto far = q.g.child[way[1][0] ^ 1];
+                cm.far0_pos = q.pos[far[0]]; cm.far1_pos = q.pos[far[1]];
+            }
+            cm.way11_pos = q.pos[way[1][1]];
+            cm.first_br = q.slot[way[1][0] / 2];
+            cm.path_off = (int)h_wbr.size();
+            cm.len = m.len; cm.share = c.share; cm.gap_idx = c.gap; cm.out_idx = (int)k;
+            cm.t0 = m.t[0]; cm.t1 = m.t[1]; cm.t2 = m.t[2];
+            cm.fresh = c.fresh ? 1 : 0;
+            for (int slot_i = 0; slot_i < 4; ++slot_i)
+                for (int r = 0; r < RATES; ++r) {
+                    const auto a = part.arm_at(c, slot_i, r);
+                    cm.at[slot_i * RATES + r] = {a.node, a.off};
+                }
+            for (int i = 1; i < m.len; ++i) {
+                h_wbr.push_back(q.slot[way[i + 1][0] / 2]);
+                h_wside.push_back(q.pos[way[i + 1][1]]);
+            }
+            hm.push_back(cm);
+        }
+        for (size_t k = 0; k < part.swap.size(); ++k) {
+            const auto& c = part.swap[k];
+            const auto& sw = q.swap[c.id];
+            const auto x = q.g.child[2 * sw.e], y = q.g.child[2 * sw.e + 1];
+            if (c.fresh) hsg.push_back({(int)k, (int)k + 1});
+            else hsg.back().to = (int)k + 1;
+            CuSwap cs{};
+            cs.e_pos = q.pos[2 * sw.e]; cs.e_branch = q.slot[sw.e];
+            cs.which = sw.which; cs.out_idx = (int)k; cs.fresh = c.fresh ? 1 : 0;
+            cs.in_pos[0] = q.pos[x[0]]; cs.in_pos[1] = q.pos[x[1]];
+            cs.in_pos[2] = q.pos[y[0]]; cs.in_pos[3] = q.pos[y[1]];
+            for (int arm = 0; arm < 5; ++arm)
+                for (int r = 0; r < RATES; ++r) {
+                    const auto a = part.arm_at(c, arm, r);
+                    cs.at[arm * RATES + r] = {a.node, a.off};
+                }
+            hs.push_back(cs);
+        }
+    }
+
+    template<class Engine, class Part, class Pass>
+    void run_parts(const Engine& q, const std::vector<Part>& parts, size_t border, Pass* const list[2]) {
+        sync_static(q);
+        const int nb = q.blocks();
+        // Flatten all parts into two buckets: first=true (list[0]) and first=false (list[1])
+        std::vector<std::vector<CuMove>> p_hm(parts.size());
+        std::vector<std::vector<CuGroup>> p_hmg(parts.size()), p_hsg(parts.size());
+        std::vector<std::vector<int>> p_wbr(parts.size()), p_wside(parts.size());
+        std::vector<std::vector<CuSwap>> p_hs(parts.size());
+        std::vector<int> p_depth(parts.size(), 1);
+        size_t max_site_pb = 1, max_ref_pb = 1, max_sum_pb = 1;
+        int max_d_all = 1;
+        #pragma omp parallel for schedule(static) if (parts.size() > 4)
+        for (size_t i = 0; i < parts.size(); ++i) {
+            pack_part(q, parts[i], p_hm[i], p_hmg[i], p_wbr[i], p_wside[i], p_hs[i], p_hsg[i], p_depth[i]);
+        }
+        for (size_t i = 0; i < parts.size(); ++i) {
+            const size_t nm = parts[i].move.size(), ns = parts[i].swap.size(), ng = (size_t)parts[i].gaps;
+            max_site_pb = std::max(max_site_pb, (nm * 5 + ns * 7 + ng * 3) * W);
+            max_d_all = std::max(max_d_all, p_depth[i]);
+            max_sum_pb = std::max(max_sum_pb, nm * 11 + ns * 22 + ng * 4);
+        }
+        max_ref_pb = 256ULL * (size_t)max_d_all * (size_t)(S + 1) * W;
+        const int span = choose_span(q, max_site_pb, max_ref_pb, max_sum_pb);
+
+        std::vector<double> h_sums_f64;
+        for (int b0 = 0; b0 < nb; b0 += span) {
+            const int cur_span = std::min(span, nb - b0);
+            const size_t cur_pitch = (size_t)cur_span * W;
+            unsigned window_mask = 0;
+            for (int b = b0; b < b0 + cur_span; ++b) window_mask |= q.mask[b];
+            ensure_swept(q, b0, cur_span, window_mask);
+
+            size_t p0 = 0;
+            while (p0 < parts.size()) {
+                size_t p1 = p0, tot_m = 0, tot_s = 0, tot_g = 0, tot_mg = 0;
+                int b_depth = 1;
+                while (p1 < parts.size()) {
+                    const size_t nm = parts[p1].move.size(), ns = parts[p1].swap.size(), ng = (size_t)parts[p1].gaps;
+                    const size_t nmg = p_hmg[p1].size();
+                    const int nd = std::max(b_depth, p_depth[p1]);
+                    const size_t next_site = ((tot_m + nm) * 5 + (tot_s + ns) * 7 + (tot_g + ng) * 3) * cur_pitch * sizeof(float);
+                    if (p1 > p0 && next_site > (512ULL << 20)) break;
+                    tot_m += nm; tot_s += ns; tot_g += ng; tot_mg += nmg; b_depth = nd;
+                    ++p1;
+                }
+                const size_t m_floats = tot_m * 5 * cur_pitch;
+                const size_t s_floats = tot_s * 7 * cur_pitch;
+                const size_t g_floats = tot_g * 3 * cur_pitch;
+                d_site.zero(std::max<size_t>(1, m_floats + s_floats));
+                if (g_floats) d_gap_site.zero(g_floats);
+                if (tot_mg) {
+                    const size_t ref_slots = std::min<size_t>(tot_mg, 256);
+                    d_ref_f.reserve(ref_slots * (size_t)b_depth * S * cur_pitch);
+                    d_ref_e.reserve(ref_slots * (size_t)b_depth * cur_pitch);
+                }
+                std::vector<CuMove> bm[2]; std::vector<CuGroup> bmg[2], bsg[2];
+                std::vector<int> bwbr[2], bwside[2]; std::vector<CuSwap> bs[2];
+                size_t m_off = 0, s_off = 0, g_off = 0;
+                for (size_t i = p0; i < p1; ++i) {
+                    const int f = parts[i].first ? 0 : 1;
+                    const int m_base = (int)bm[f].size();
+                    const int p_base = (int)bwbr[f].size();
+                    for (auto g : p_hmg[i]) bmg[f].push_back({g.from + m_base, g.to + m_base});
+                    for (auto cm : p_hm[i]) {
+                        cm.out_idx += (int)m_off;
+                        if (cm.gap_idx >= 0) cm.gap_idx += (int)g_off;
+                        cm.path_off += p_base;
+                        bm[f].push_back(cm);
+                    }
+                    bwbr[f].insert(bwbr[f].end(), p_wbr[i].begin(), p_wbr[i].end());
+                    bwside[f].insert(bwside[f].end(), p_wside[i].begin(), p_wside[i].end());
+                    const int s_base = (int)bs[f].size();
+                    for (auto g : p_hsg[i]) bsg[f].push_back({g.from + s_base, g.to + s_base});
+                    for (auto cs : p_hs[i]) { cs.out_idx += (int)s_off; bs[f].push_back(cs); }
+                    m_off += parts[i].move.size();
+                    s_off += parts[i].swap.size();
+                    g_off += (size_t)parts[i].gaps;
+                }
+                for (int f = 0; f < 2; ++f) {
+                    if (!bm[f].empty()) {
+                        dbm[f].copy(bm[f]); dbmg[f].copy(bmg[f]);
+                        if (!bwbr[f].empty()) { dbwbr[f].copy(bwbr[f]); dbwside[f].copy(bwside[f]); }
+                    }
+                    if (!bs[f].empty()) { dbs[f].copy(bs[f]); dbsg[f].copy(bsg[f]); }
+                }
+                for (int r = 0; r < RATES; ++r) {
+                    if (!((window_mask >> r) & 1u)) continue;
+                    const auto ctx = make_ctx(q, b0, cur_span, cache_all_rates ? r : 0);
+                    if (!cache_all_rates) {
+                        for (size_t lv = 0; lv + 1 < level_off.size(); ++lv) {
+                            const int cnt = level_off[lv + 1] - level_off[lv];
+                            if (cnt > 0) launch_sweep_level<S>(ctx, r, d_level_nodes.data + level_off[lv], cnt);
+                        }
+                    }
+                    if (!bm[0].empty()) launch_regrafts<S, true, true>(ctx, r, dbmg[0].data, (int)bmg[0].size(), dbm[0].data, dbwbr[0].data, dbwside[0].data, d_ref_f.data, d_ref_e.data, b_depth, d_site.data, d_gap_site.data);
+                    if (!bm[1].empty()) launch_regrafts<S, false, true>(ctx, r, dbmg[1].data, (int)bmg[1].size(), dbm[1].data, dbwbr[1].data, dbwside[1].data, d_ref_f.data, d_ref_e.data, b_depth, d_site.data, d_gap_site.data);
+                    if (!bs[0].empty()) launch_interchanges<S, true, true>(ctx, r, dbsg[0].data, (int)bsg[0].size(), dbs[0].data, d_site.data + m_floats);
+                    if (!bs[1].empty()) launch_interchanges<S, false, true>(ctx, r, dbsg[1].data, (int)bsg[1].size(), dbs[1].data, d_site.data + m_floats);
+                }
+                // Half-warp exact close<3/5/1> + on-GPU FP64 block reduction in exact ascending b = 0..cur_span-1 order!
+                const size_t sm_n = tot_m * (size_t)cur_span * 11;
+                const size_t ss_n = tot_s * (size_t)cur_span * 22;
+                const size_t sg_n = tot_g * (size_t)cur_span * 4;
+                const size_t rm_n = tot_m * 11, rs_n = tot_s * 22, rg_n = tot_g * 4;
+                d_sums.reserve(std::max<size_t>(1, sm_n + ss_n + sg_n));
+                d_sums_f64.reserve(std::max<size_t>(1, rm_n + rs_n + rg_n));
+                if (tot_m) {
+                    launch_close_blocks<3>(d_site.data, d_count.data + (size_t)b0 * W, cur_span, (int)tot_m, d_sums.data);
+                    launch_reduce_close_f64(d_sums.data, cur_span, (int)tot_m, 11, d_sums_f64.data);
+                }
+                if (tot_s) {
+                    launch_close_blocks<5>(d_site.data + m_floats, d_count.data + (size_t)b0 * W, cur_span, (int)tot_s, d_sums.data + sm_n);
+                    launch_reduce_close_f64(d_sums.data + sm_n, cur_span, (int)tot_s, 22, d_sums_f64.data + rm_n);
+                }
+                if (tot_g) {
+                    launch_close_blocks<1>(d_gap_site.data, d_count.data + (size_t)b0 * W, cur_span, (int)tot_g, d_sums.data + sm_n + ss_n);
+                    launch_reduce_close_f64(d_sums.data + sm_n + ss_n, cur_span, (int)tot_g, 4, d_sums_f64.data + rm_n + rs_n);
+                }
+                h_sums_f64.resize(rm_n + rs_n + rg_n);
+                if (!h_sums_f64.empty()) copy_to_host(h_sums_f64.data(), d_sums_f64.data, h_sums_f64.size() * sizeof(double));
+                {
+                    size_t mi = 0, si = 0, gi = 0;
+                    for (size_t i = p0; i < p1; ++i) {
+                        Pass& x = *list[i >= border];
+                        for (const auto& y : parts[i].move) {
+                            const double* ptr = h_sums_f64.data() + (mi++) * 11;
+                            Engine::template take_f64<3>(ptr, x.m[y.out]);
+                        }
+                        for (const auto& y : parts[i].swap) {
+                            const double* ptr = h_sums_f64.data() + rm_n + (si++) * 22;
+                            Engine::template take_f64<5>(ptr, x.s[y.out]);
+                        }
+                        for (int gk : parts[i].g_out) {
+                            const double* ptr = h_sums_f64.data() + rm_n + rs_n + (gi++) * 4;
+                            Engine::template take_f64<1>(ptr, x.g[gk]);
+                        }
+                    }
+                }
+                p0 = p1;
+            }
+        }
+    }
+
+    template<class Engine, class Part, class Pass>
+    void run_sites(const Engine& q, const std::vector<Part>& parts, const Pass& x, float* row) {
+        sync_static(q);
+        const int nb = q.blocks();
+        std::vector<std::vector<CuMove>> p_hm(parts.size());
+        std::vector<std::vector<CuGroup>> p_hmg(parts.size()), p_hsg(parts.size());
+        std::vector<std::vector<int>> p_wbr(parts.size()), p_wside(parts.size());
+        std::vector<std::vector<CuSwap>> p_hs(parts.size());
+        std::vector<int> p_depth(parts.size(), 1);
+        size_t max_site_pb = 1;
+        int max_d_all = 1;
+        #pragma omp parallel for schedule(static) if (parts.size() > 4)
+        for (size_t i = 0; i < parts.size(); ++i) {
+            pack_part(q, parts[i], p_hm[i], p_hmg[i], p_wbr[i], p_wside[i], p_hs[i], p_hsg[i], p_depth[i]);
+        }
+        for (size_t i = 0; i < parts.size(); ++i) {
+            max_site_pb = std::max(max_site_pb, (parts[i].move.size() + parts[i].swap.size()) * W);
+            max_d_all = std::max(max_d_all, p_depth[i]);
+        }
+        const size_t max_ref_pb = 256ULL * (size_t)max_d_all * (size_t)(S + 1) * W;
+        const int span = choose_span(q, max_site_pb, max_ref_pb, 0);
+
+        std::vector<float> h_site;
+        for (int b0 = 0; b0 < nb; b0 += span) {
+            const int cur_span = std::min(span, nb - b0);
+            const size_t cur_pitch = (size_t)cur_span * W;
+            unsigned window_mask = 0;
+            for (int b = b0; b < b0 + cur_span; ++b) window_mask |= q.mask[b];
+            ensure_swept(q, b0, cur_span, window_mask);
+
+            size_t p0 = 0;
+            while (p0 < parts.size()) {
+                size_t p1 = p0, tot_m = 0, tot_s = 0, tot_mg = 0;
+                int b_depth = 1;
+                while (p1 < parts.size()) {
+                    const size_t nm = parts[p1].move.size(), ns = parts[p1].swap.size(), nmg = p_hmg[p1].size();
+                    const int nd = std::max(b_depth, p_depth[p1]);
+                    const size_t next_site = (tot_m + nm + tot_s + ns) * cur_pitch * sizeof(float);
+                    if (p1 > p0 && next_site > (512ULL << 20)) break;
+                    tot_m += nm; tot_s += ns; tot_mg += nmg; b_depth = nd;
+                    ++p1;
+                }
+                const size_t tot_c = tot_m + tot_s;
+                d_site.zero(std::max<size_t>(1, tot_c * cur_pitch));
+                if (tot_mg) {
+                    const size_t ref_slots = std::min<size_t>(tot_mg, 256);
+                    d_ref_f.reserve(ref_slots * (size_t)b_depth * S * cur_pitch);
+                    d_ref_e.reserve(ref_slots * (size_t)b_depth * cur_pitch);
+                }
+                std::vector<CuMove> bm; std::vector<CuGroup> bmg, bsg;
+                std::vector<int> bwbr, bwside; std::vector<CuSwap> bs;
+                size_t m_off = 0, s_off = 0;
+                for (size_t i = p0; i < p1; ++i) {
+                    const int m_base = (int)bm.size(), p_base = (int)bwbr.size();
+                    for (auto g : p_hmg[i]) bmg.push_back({g.from + m_base, g.to + m_base});
+                    for (auto cm : p_hm[i]) { cm.out_idx += (int)m_off; cm.path_off += p_base; bm.push_back(cm); }
+                    bwbr.insert(bwbr.end(), p_wbr[i].begin(), p_wbr[i].end());
+                    bwside.insert(bwside.end(), p_wside[i].begin(), p_wside[i].end());
+                    const int s_base = (int)bs.size();
+                    for (auto g : p_hsg[i]) bsg.push_back({g.from + s_base, g.to + s_base});
+                    for (auto cs : p_hs[i]) { cs.out_idx += (int)s_off; bs.push_back(cs); }
+                    m_off += parts[i].move.size(); s_off += parts[i].swap.size();
+                }
+                if (!bm.empty()) {
+                    dbm[0].copy(bm); dbmg[0].copy(bmg);
+                    if (!bwbr.empty()) { dbwbr[0].copy(bwbr); dbwside[0].copy(bwside); }
+                }
+                if (!bs.empty()) { dbs[0].copy(bs); dbsg[0].copy(bsg); }
+                for (int r = 0; r < RATES; ++r) {
+                    if (!((window_mask >> r) & 1u)) continue;
+                    const auto ctx = make_ctx(q, b0, cur_span, cache_all_rates ? r : 0);
+                    if (!cache_all_rates) {
+                        for (size_t lv = 0; lv + 1 < level_off.size(); ++lv) {
+                            const int cnt = level_off[lv + 1] - level_off[lv];
+                            if (cnt > 0) launch_sweep_level<S>(ctx, r, d_level_nodes.data + level_off[lv], cnt);
+                        }
+                    }
+                    if (!bm.empty()) launch_regrafts<S, false, false>(ctx, r, dbmg[0].data, (int)bmg.size(), dbm[0].data, dbwbr[0].data, dbwside[0].data, d_ref_f.data, d_ref_e.data, b_depth, d_site.data, nullptr);
+                    if (!bs.empty()) launch_interchanges<S, false, false>(ctx, r, dbsg[0].data, (int)bsg.size(), dbs[0].data, d_site.data + tot_m * cur_pitch);
+                }
+                if (tot_c) {
+                    launch_logs(d_site.data, (int)cur_pitch, (int)tot_c);
+                    h_site.resize(tot_c * cur_pitch);
+                    copy_to_host(h_site.data(), d_site.data, h_site.size() * sizeof(float));
+                    size_t mi = 0, si = 0;
+                    for (size_t i = p0; i < p1; ++i) {
+                        for (const auto& y : parts[i].move) {
+                            const float* base_ptr = h_site.data() + (mi++) * cur_pitch;
+                            for (int b = 0; b < cur_span; ++b) q.spread(b0 + b, base_ptr + (size_t)b * W, row + (x.swap.size() + y.out) * q.data.p);
+                        }
+                        for (const auto& y : parts[i].swap) {
+                            const float* base_ptr = h_site.data() + (tot_m + si++) * cur_pitch;
+                            for (int b = 0; b < cur_span; ++b) q.spread(b0 + b, base_ptr + (size_t)b * W, row + (size_t)y.out * q.data.p);
+                        }
+                    }
+                }
+                p0 = p1;
+            }
+        }
+    }
+
+    // GPU whole(): posterior() + eval(slopes, joint) with exact CPU accumulation order & 4-rate sweep caching!
+    template<class Engine, class DoubleVec>
+    double run_whole(Engine& q, int nw, DoubleVec* slopes, DoubleVec* joint, double (*combine_fn)(Engine&, int, const float*, const int32_t*, float, int&)) {
+        sync_static(q);
+        const int nb = q.blocks(), E = q.g.E;
+        // Build CuEdge array for all E edges in visiting order (0..E-1)
+        std::vector<CuEdge> h_edges(E);
+        #pragma omp parallel for schedule(static) if (E > 1024)
+        for (int i = 0; i < E; ++i) {
+            const int d = q.order[i];
+            const auto& pl = q.place[i];
+            CuEdge ce{};
+            ce.tip = pl.tip;
+            const bool root_tip = (i == E - 1 && q.place[E].tip >= 0);
+            ce.own_pos = root_tip ? -1 : q.pos[d];
+            if (pl.tip < 0) {
+                ce.in0 = q.pos[q.g.child[d][0]];
+                ce.in1 = q.pos[q.g.child[d][1]];
+            } else { ce.in0 = ce.in1 = -1; }
+            if (root_tip) {
+                ce.bey_tip = q.place[E].tip;
+                ce.bey0 = ce.bey1 = -1;
+            } else {
+                ce.bey_tip = -1;
+                const auto ch = q.g.child[d ^ 1];
+                ce.bey0 = q.pos[ch[0]];
+                ce.bey1 = q.pos[ch[1]];
+            }
+            for (int r = 0; r < RATES; ++r) {
+                const auto a = q.branch[(size_t)r * E + i];
+                ce.at[r] = {a.node, a.off};
+            }
+            h_edges[i] = ce;
+        }
+        d_edges.copy(h_edges);
+
+        // Choose VRAM-safe block span for whole() (all 4 rates needed for posterior + down!)
+        const size_t slope_pb = slopes ? (size_t)E * 2 : 0;
+        const size_t joint_pb = joint ? (size_t)E * S * S : 0;
+        const int span = choose_span(q, 4 * W, 0, slope_pb + joint_pb);
+
+// All-4-rate sweep uses ignore_mask=true cleanly without touching d_mask!
+
+        if (slopes) slopes->assign((size_t)E * RATES * 2, 0.0);
+        if (joint) joint->assign((size_t)E * RATES * S * S, 0.0);
+        std::vector<double> part(nb, 0.0);
+        const float least = 0.0f;
+
+        // Exact CPU accumulation structure (matches TreeEngine::whole chunking bit-for-bit!)
+        const bool chunked_acc = (nb >= 4 * nw || nw == 1 || nb > 128);
+        const int acc_span = chunked_acc ? (nb + 127) / 128 : 1;
+        const int acc_tasks = chunked_acc ? (nb + acc_span - 1) / acc_span : nb;
+        std::vector<double> cur_s_sum(slopes ? slopes->size() : 0, 0.0);
+        std::vector<double> cur_j_sum(joint ? joint->size() : 0, 0.0);
+        int cur_acc_task = 0;
+
+        std::vector<float> h_like, h_slope, h_joint;
+        std::vector<int32_t> h_shift;
+        const bool single_gpu_reduce = (slopes != nullptr && span >= nb);
+        const int root_down = (slopes || joint) ? q.place[E].tip : -1;
+        for (int b0 = 0; b0 < nb; b0 += span) {
+            const int cur_span = std::min(span, nb - b0);
+            const size_t cur_pitch = (size_t)cur_span * W;
+            ensure_swept(q, b0, cur_span, 0xFu, root_down);
+            d_like.reserve((size_t)RATES * cur_pitch);
+            d_shift.reserve((size_t)RATES * cur_pitch);
+            for (int r = 0; r < RATES; ++r) {
+                const auto ctx = make_ctx(q, b0, cur_span, cache_all_rates ? r : 0, root_down);
+                if (!cache_all_rates) {
+                    for (size_t lv = 0; lv + 1 < level_off.size(); ++lv) {
+                        const int cnt = level_off[lv + 1] - level_off[lv];
+                        if (cnt > 0) launch_sweep_level<S>(ctx, r, d_level_nodes.data + level_off[lv], cnt, true);
+                    }
+                }
+                launch_root_like<S>(ctx, r, h_edges[E - 1], d_like.data + (size_t)r * cur_pitch, d_shift.data + (size_t)r * cur_pitch);
+            }
+            h_like.resize((size_t)RATES * cur_pitch);
+            h_shift.resize((size_t)RATES * cur_pitch);
+            copy_to_host(h_like.data(), d_like.data, h_like.size() * sizeof(float));
+            copy_to_host(h_shift.data(), d_shift.data, h_shift.size() * sizeof(int32_t));
+            for (int b = 0; b < cur_span; ++b) {
+                float blk_like[RATES * W];
+                int32_t blk_shift[RATES * W];
+                for (int r = 0; r < RATES; ++r) {
+                    std::copy_n(h_like.data() + (size_t)r * cur_pitch + (size_t)b * W, W, blk_like + r * W);
+                    std::copy_n(h_shift.data() + (size_t)r * cur_pitch + (size_t)b * W, W, blk_shift + r * W);
+                }
+                int active = 0;
+                part[b0 + b] = combine_fn(q, (b0 + b) * W, blk_like, blk_shift, least, active);
+            }
+            if (slopes) {
+                d_post.reserve((size_t)nb * RATES * W);
+                copy_to_device(d_post.data + (size_t)b0 * RATES * W, q.post(b0), (size_t)cur_span * RATES * W * sizeof(float));
+                d_slope.reserve((size_t)cur_span * E * 2);
+                if (joint) d_joint.reserve((size_t)cur_span * E * S * S);
+                if (single_gpu_reduce) {
+                    d_slope_f64.reserve(slopes->size());
+                    if (joint) d_joint_f64.reserve(joint->size());
+                    for (int r = 0; r < RATES; ++r) {
+                        const auto ctx = make_ctx(q, b0, cur_span, cache_all_rates ? r : 0, root_down);
+                        if (!cache_all_rates) {
+                            for (size_t lv = 0; lv + 1 < level_off.size(); ++lv) {
+                                const int cnt = level_off[lv + 1] - level_off[lv];
+                                if (cnt > 0) launch_sweep_level<S>(ctx, r, d_level_nodes.data + level_off[lv], cnt, true);
+                            }
+                        }
+                        launch_down_eval<S>(ctx, r, d_edges.data, E, d_slope.data, joint ? d_joint.data : nullptr);
+                        launch_reduce_whole_f64(d_slope.data, cur_span, E, 2, r, chunked_acc ? acc_span : 0, d_slope_f64.data);
+                        if (joint) launch_reduce_whole_f64(d_joint.data, cur_span, E, S * S, r, chunked_acc ? acc_span : 0, d_joint_f64.data);
+                    }
+                    copy_to_host(slopes->data(), d_slope_f64.data, slopes->size() * sizeof(double));
+                    if (joint) copy_to_host(joint->data(), d_joint_f64.data, joint->size() * sizeof(double));
+                } else {
+                    h_slope.resize((size_t)RATES * cur_span * E * 2);
+                    if (joint) h_joint.resize((size_t)RATES * cur_span * E * S * S);
+                    for (int r = 0; r < RATES; ++r) {
+                        const auto ctx = make_ctx(q, b0, cur_span, cache_all_rates ? r : 0, root_down);
+                        if (!cache_all_rates) {
+                            for (size_t lv = 0; lv + 1 < level_off.size(); ++lv) {
+                                const int cnt = level_off[lv + 1] - level_off[lv];
+                                if (cnt > 0) launch_sweep_level<S>(ctx, r, d_level_nodes.data + level_off[lv], cnt, true);
+                            }
+                        }
+                        launch_down_eval<S>(ctx, r, d_edges.data, E, d_slope.data, joint ? d_joint.data : nullptr);
+                        copy_to_host(h_slope.data() + (size_t)r * cur_span * E * 2, d_slope.data, (size_t)cur_span * E * 2 * sizeof(float));
+                        if (joint) copy_to_host(h_joint.data() + (size_t)r * cur_span * E * S * S, d_joint.data, (size_t)cur_span * E * S * S * sizeof(float));
+                    }
+                    for (int b = 0; b < cur_span; ++b) {
+                        const int gb = b0 + b;
+                        if (chunked_acc) {
+                            const int t_idx = gb / acc_span;
+                            if (t_idx != cur_acc_task) {
+                                for (size_t k = 0; k < cur_s_sum.size(); ++k) (*slopes)[k] += cur_s_sum[k];
+                                for (size_t k = 0; k < cur_j_sum.size(); ++k) (*joint)[k] += cur_j_sum[k];
+                                std::fill(cur_s_sum.begin(), cur_s_sum.end(), 0.0);
+                                std::fill(cur_j_sum.begin(), cur_j_sum.end(), 0.0);
+                                cur_acc_task = t_idx;
+                            }
+                            for (int r = 0; r < RATES; ++r) {
+                                const float* sp = h_slope.data() + ((size_t)r * cur_span + b) * E * 2;
+                                for (int i = 0; i < E; ++i) {
+                                    cur_s_sum[((size_t)i * RATES + r) * 2]     += sp[2 * i];
+                                    cur_s_sum[((size_t)i * RATES + r) * 2 + 1] += sp[2 * i + 1];
+                                }
+                                if (joint) {
+                                    const float* jp = h_joint.data() + ((size_t)r * cur_span + b) * E * S * S;
+                                    for (int i = 0; i < E; ++i)
+                                        for (int k = 0; k < S * S; ++k)
+                                            cur_j_sum[((size_t)i * RATES + r) * S * S + k] += jp[(size_t)i * S * S + k];
+                                }
+                            }
+                        } else {
+                            for (int r = 0; r < RATES; ++r) {
+                                const float* sp = h_slope.data() + ((size_t)r * cur_span + b) * E * 2;
+                                for (int i = 0; i < E; ++i) {
+                                    (*slopes)[((size_t)i * RATES + r) * 2]     += sp[2 * i];
+                                    (*slopes)[((size_t)i * RATES + r) * 2 + 1] += sp[2 * i + 1];
+                                }
+                                if (joint) {
+                                    const float* jp = h_joint.data() + ((size_t)r * cur_span + b) * E * S * S;
+                                    for (int i = 0; i < E; ++i)
+                                        for (int k = 0; k < S * S; ++k)
+                                            (*joint)[((size_t)i * RATES + r) * S * S + k] += jp[(size_t)i * S * S + k];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (slopes && chunked_acc && !single_gpu_reduce) {
+            for (size_t k = 0; k < cur_s_sum.size(); ++k) (*slopes)[k] += cur_s_sum[k];
+            for (size_t k = 0; k < cur_j_sum.size(); ++k) (*joint)[k] += cur_j_sum[k];
+        }
         double ll = 0.0;
-        for (int block = 0; block < q.blocks(); block += blocks) {
-            prepare(q, block * Q::W);
-            const size_t n = (size_t)4 * v.p;
-            exponents.reserve(n);
-            rate_prob.reserve(n);
-            root(v, inward.ptr, exponents.ptr, rate_prob.ptr);
-            likelihood.resize(n);
-            shift.resize(n);
-            download(shift.data(), exponents.ptr, n * sizeof(int));
-            download(likelihood.data(), rate_prob.ptr, n * sizeof(float));
-            for (int c = 0; c < v.pitch / Q::W; ++c) {
-                typename Q::I power[4][Q::H]{};
-                auto* post = q.weight.get()[block + c].v;
-                for (int r = 0; r < 4; ++r) {
-                    const int index = r * v.p + c * Q::W;
-                    const int size = std::min(v.p - c * Q::W, Q::W);
-                    std::memcpy(power[r], shift.data() + index, size * sizeof(int));
-                    std::memset(post + r * Q::H, 0, Q::W * sizeof(float));
-                    std::memcpy(post + r * Q::H, likelihood.data() + index, size * sizeof(float));
-                }
-                ll += Q::finish_rates(q, (block + c) * Q::W, post, q.modal.data(), power);
-            }
-            v.posterior = prob.copy(reinterpret_cast<const float*>(q.weight.get() + block), (size_t)4 * v.pitch);
-            if (stats) {
-                const size_t cells = (size_t)v.e * 4 * (joint ? S * S : 2);
-                slope_part.reserve((size_t)(joint ? S * S : 2) * (v.pitch / Q::W));
-                slope_sum.reserve(cells);
-                slopes(v, counts.ptr, joint, slope_part.ptr, slope_part.capacity, slope_sum.ptr, offset != 0);
-                if (offset + v.p == v.stride) {
-                    sums.resize(cells);
-                    download(sums.data(), slope_sum.ptr, cells * sizeof(double));
-                }
-            }
-        }
+        for (double v : part) ll += v;
         return ll;
     }
 
-    // Match the original reduction exactly, including the host logarithm.
-    Buffer<float> ratios;
-    Pinned<float> host;
-    std::vector<double> gradient;
-    template<int D, class Q, class Result> void close(const Q& q, const float* values, size_t n, Result* dst) {
-        if (!n) return;
-        constexpr int fields = D + D * (D + 1) / 2;
-        const size_t size = n * v.p, stats = n * fields;
-        gradient.resize(stats);
-        totals.reserve(stats);
-        if (offset) {
-            for (size_t k = 0; k < n; ++k) {
-                double* z = gradient.data() + k * fields;
-                const Result& y = dst[k];
-                for (int i = 0; i < D; ++i) *z++ = y.g[i];
-                for (int i = 0; i < D; ++i) for (int j = 0; j <= i; ++j) *z++ = y.h[i][j];
-            }
-            upload(totals.ptr, gradient.data(), stats * sizeof(double));
+    // GPU slopes_at_zero(): exact match to CPU Kernel::bare across all 4 rates (reuses 4-rate sweep cache!).
+    template<class Engine>
+    void run_slopes_at_zero(const Engine& q, const std::vector<int>& edges, float* row) {
+        if (edges.empty()) return;
+        sync_static(q);
+        const int nb = q.blocks(), ne = (int)edges.size();
+        std::vector<int> h_ep(ne), h_in4((size_t)ne * 4);
+        for (int k = 0; k < ne; ++k) {
+            const int e = edges[k];
+            h_ep[k] = q.pos[2 * e];
+            const auto x = q.g.child[2 * e], y = q.g.child[2 * e + 1];
+            h_in4[4 * k + 0] = q.pos[x[0]]; h_in4[4 * k + 1] = q.pos[x[1]];
+            h_in4[4 * k + 2] = q.pos[y[0]]; h_in4[4 * k + 3] = q.pos[y[1]];
         }
-        gradients<D>(v.pitch, v.p, (int)n, counts.ptr, values,
-                     ratios.reserve(size), partial.reserve(stats * (v.pitch / Q::W)), totals.ptr, offset != 0);
-        host.resize(size);
-        download(host.data(), ratios.ptr, size * sizeof(float));
-        download(gradient.data(), totals.ptr, stats * sizeof(double));
-#ifdef _OPENMP
-        #pragma omp parallel for schedule(static)
-#endif
-        for (size_t k = 0; k < n; ++k) {
-            Result& y = dst[k];
-            const float* x = host.data() + k * v.p;
-            const double* z = gradient.data() + k * fields;
-            double ll = offset ? y.ll : 0.0;
-            for (int start = 0; start < v.p; start += Q::W) {
-                double sum = 0.0;
-                const int stop = std::min(start + Q::W, v.p);
-                for (int j = start; j < stop; ++j) {
-                    const double r = x[j];
-                    if (!(r > 0.0)) {
-                        sum = std::isnan(r) ? std::numeric_limits<double>::quiet_NaN() : -INFINITY;
-                        break;
+        d_bare_ep.copy(h_ep);
+        d_bare_in4.copy(h_in4);
+// All-4-rate sweep uses ignore_mask=true cleanly without touching d_mask!
+
+        const int span = choose_span(q, (size_t)ne * 3 * W, 0, 0);
+        std::vector<float> h_out;
+        for (int b0 = 0; b0 < nb; b0 += span) {
+            const int cur_span = std::min(span, nb - b0);
+            const size_t cur_pitch = (size_t)cur_span * W;
+            ensure_swept(q, b0, cur_span, 0xFu);
+            d_site.zero((size_t)ne * 2 * cur_pitch);
+            for (int r = 0; r < RATES; ++r) {
+                const auto ctx = make_ctx(q, b0, cur_span, cache_all_rates ? r : 0);
+                if (!cache_all_rates) {
+                    for (size_t lv = 0; lv + 1 < level_off.size(); ++lv) {
+                        const int cnt = level_off[lv + 1] - level_off[lv];
+                        if (cnt > 0) launch_sweep_level<S>(ctx, r, d_level_nodes.data + level_off[lv], cnt, true);
                     }
-                    sum += q.data.weight[offset + j] * std::log(r);
                 }
-                ll += sum;
+                launch_bare<S>(ctx, r, d_bare_ep.data, d_bare_in4.data, ne, d_site.data);
             }
-            y.ll = ll;
-            for (int i = 0; i < D; ++i) y.g[i] = *z++;
-            for (int i = 0; i < D; ++i) for (int j = 0; j <= i; ++j) y.h[i][j] = *z++;
+            d_bare_out.reserve((size_t)ne * cur_pitch);
+            launch_bare_finish(d_site.data, (int)cur_pitch, ne, d_bare_out.data);
+            h_out.resize((size_t)ne * cur_pitch);
+            copy_to_host(h_out.data(), d_bare_out.data, h_out.size() * sizeof(float));
+            for (int k = 0; k < ne; ++k) {
+                const float* bp = h_out.data() + (size_t)k * cur_pitch;
+                for (int b = 0; b < cur_span; ++b) q.spread(b0 + b, bp + (size_t)b * W, row + (size_t)k * q.data.p);
+            }
         }
     }
-    void logs(size_t n, float* dst) {
-        host.resize(n * v.p);
-        download(host.data(), output.ptr, n * v.p * sizeof(float));
-#ifdef _OPENMP
-        #pragma omp parallel for schedule(static)
-#endif
-        for (size_t k = 0; k < n; ++k) site_logs(v.p, host.data() + k * v.p, dst + k * v.stride + offset);
-    }
-    static void site_logs(int n, const float* src, float* dst) {
-        const float tiny = std::numeric_limits<float>::min();
-        for (int j = 0; j < n; ++j) {
-            const float x = src[j];
-            dst[j] = std::isfinite(x) ? std::log(x > tiny ? x : tiny) : std::numeric_limits<float>::quiet_NaN();
+
+    // GPU Resampling::sum(): bit-exact sequential __fmaf_rn matching CPU add_counts (zero ODR change to struct Resampling!).
+    template<class Resamp, class FloatArr>
+    void run_resample_sum(Resamp& resamp, const float* x, int rows, int draws, FloatArr& y) {
+        constexpr int WIDTH = Resamp::WIDTH;
+        const int P = resamp.patterns;
+        y.size((size_t)rows * WIDTH + 1);
+        if (P == 0 || rows <= 0) {
+            std::fill_n(y.get(), (size_t)std::max(rows, 0) * WIDTH, 0.0f);
+            return;
         }
-    }
-    template<class Q> void run(const Q& q, typename Q::Pass& p, float* rows) {
-        for (int block = 0; block < q.blocks(); block += blocks) {
-            prepare(q, block * Q::W);
-            v.posterior = prob.copy(reinterpret_cast<const float*>(q.weight.get() + block), (size_t)4 * v.pitch);
-            evaluate(q, p, rows);
+        d_rx.copy(x, (size_t)rows * P);
+        d_ry.reserve((size_t)rows * WIDTH);
+        for (int first = 0; first < P; first += resamp.window) {
+            resamp.hold(first);
+            const int size = std::min(resamp.window, P - first);
+            if (cached_resamp_ptr != (const void*)&resamp || cached_resamp_from != first) {
+                d_rplace.copy(resamp.place);
+                if (!resamp.rare.empty()) d_rrare.copy(resamp.rare.data(), resamp.rare.size());
+                if (!resamp.frequent.empty()) d_rfreq.copy(resamp.frequent.data(), resamp.frequent.size());
+                cached_resamp_ptr = (const void*)&resamp;
+                cached_resamp_from = first;
+            }
+            launch_resample_sum(
+                d_rx.data, P, first, size, rows,
+                d_rplace.data, d_rrare.data, d_rfreq.data,
+                WIDTH, draws, first > 0, d_ry.data
+            );
         }
-    }
-    template<class Q> void evaluate(const Q& q, typename Q::Pass& p, float* rows) {
-        const size_t pitch = v.pitch;
-        const size_t span = (size_t)blocks * Q::W;
-        const size_t chunk = std::max<size_t>(1, transfer / ((rows ? 1 : 6) * span));
-        std::vector<Exchange> x;
-        for (size_t from = 0; from < p.swap.size(); from += chunk) {
-            const size_t n = std::min(chunk, p.swap.size() - from);
-            x.resize(n);
-            for (size_t j = 0; j < n; ++j) {
-                const auto& s = q.swap[p.swap[from + j]];
-                const auto a = q.g.child[2 * s.e], b = q.g.child[2 * s.e + 1];
-                const int d[] = {a[0], a[1], b[0], b[1]};
-                x[j].edge = 2 * s.e;
-                for (int i = 0; i < 4; ++i) {
-                    x[j].dir[i] = d[i];
-                    x[j].perm[i] = Q::PAIRS[s.which][i];
-                    x[j].t[i] = s.t[i];
-                }
-                x[j].t[4] = s.t[4];
-            }
-            const size_t stride = pitch * (rows ? 1 : 6);
-            output.reserve(n * stride);
-            swaps(v, (int)n, exchanges.copy(x.data(), n), output.ptr, !rows);
-            if (rows) logs(n, rows + from * v.stride);
-            else close<5>(q, output.ptr, n, p.s.data() + from);
-        }
-        if (p.move.empty()) return;
-        std::vector<Placement> y;
-        std::vector<Step> step;
-        size_t next_gap = 0;
-        float length = 0.0f;
-        for (size_t from = 0; from < p.move.size();) {
-            const size_t limit = std::min(chunk, p.move.size() - from);
-            size_t n = 0, steps = 0;
-            while (n < limit) {
-                const size_t size = (size_t)q.move[p.move[from + n]].len + 1;
-                if (n && steps + size > path.capacity) break;
-                steps += size;
-                ++n;
-            }
-            const size_t first_gap = next_gap;
-            y.resize(n);
-            step.clear();
-            step.reserve(steps);
-            for (size_t j = 0; j < n; ++j) {
-                const auto& m = q.move[p.move[from + j]];
-                if (!m.share) length = m.gap;
-                int gap_id = -1;
-                if (next_gap < p.gap.size() && p.gap[next_gap] == m.d) gap_id = (int)(next_gap++ - first_gap);
-                if ((size_t)m.len + 1 + step.size() > (size_t)std::numeric_limits<int>::max())
-                    throw Unavailable("path tile exceeds index range");
-                y[j] = {m.d, m.z, (int)step.size(), m.len, gap_id, {m.t[0], m.t[1], m.t[2]}, length};
-                for (int i = 0; i <= m.len; ++i) {
-                    const auto b = q.steps[m.path + i];
-                    step.push_back({b[0], b[1]});
-                }
-            }
-            const size_t stride = pitch * (rows ? 1 : 4), gaps = next_gap - first_gap;
-            const size_t total = n * stride + 2 * gaps * pitch;
-            output.reserve(total);
-            moves(v, (int)n, placements.copy(y.data(), n), path.copy(step.data(), step.size()),
-                  output.ptr, rows ? nullptr : output.ptr + n * stride);
-            if (rows) logs(n, rows + (p.swap.size() + from) * v.stride);
-            else {
-                close<3>(q, output.ptr, n, p.m.data() + from);
-                if (gaps) close<1>(q, output.ptr + n * stride, gaps, p.g.data() + first_gap);
-            }
-            from += n;
-        }
+        copy_to_host(y.get(), d_ry.data, (size_t)rows * WIDTH * sizeof(float));
     }
 };
-#endif
-} // namespace cladon::pathml::device
+
+} // namespace device
+} // namespace pathml
+} // namespace cladon

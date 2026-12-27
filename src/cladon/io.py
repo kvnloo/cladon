@@ -309,9 +309,13 @@ def encode_aligned_matrix_uint8(
         lut = _DNA_ALN_LUT if is_nuc else _AA_ALN_LUT
     else:
         lut = _DNA_LUT if is_nuc else _AA_LUT
-    joined = "".join(seqs).encode("ascii", errors="replace")
-    raw = np.frombuffer(joined, dtype=np.uint8).reshape(N, M)
-    return np.ascontiguousarray(lut[raw], dtype=np.uint8)
+    out = np.empty((N, M), dtype=np.uint8)
+    table = lut.tobytes()
+    for i, s in enumerate(seqs):
+        if len(s) != M:
+            raise ValueError("Aligned sequences must have equal length")
+        out[i] = np.frombuffer(s.encode("ascii", errors="replace").translate(table), dtype=np.uint8)
+    return out
 
 
 def encode_struct_3di_flat(

@@ -575,14 +575,17 @@ int main() {{
     for (const auto& e : t.edges) assert(std::isfinite(e.length) && e.length > 0.0);
 
     {{
-        RatioEngine<20>::Sites<1> s_zero{{}};
-        Info<1> out_z{{}};
-        RatioEngine<20>::close(ts.engine, s_zero, 0, out_z);
-        assert(std::isinf(out_z.ll) && out_z.ll < 0.0);
-        RatioEngine<20>::Sites<1> s_nan{{}}; s_nan.v[0][0][0] = std::numeric_limits<float>::quiet_NaN();
-        Info<1> out_n{{}};
-        RatioEngine<20>::close(ts.engine, s_nan, 0, out_n);
-        assert(std::isnan(out_n.ll));
+        using K = TreeEngine<20>::Kernel<Plain>;
+        K::F values_z[3 * K::H]{{}}, count_z[K::H]{{}};
+        float sum_z[SUMS<1>];
+        values_z[0][0] = 0.0f; values_z[2 * K::H][0] = 1.0f; count_z[0][0] = 1.0f;
+        K::close<1>(values_z, count_z, sum_z, 1);
+        assert(std::isinf(sum_z[0]) && sum_z[0] < 0.0f);
+        K::F values_n[3 * K::H]{{}};
+        float sum_n[SUMS<1>];
+        values_n[0][0] = std::numeric_limits<float>::quiet_NaN(); values_n[2 * K::H][0] = 1.0f;
+        K::close<1>(values_n, count_z, sum_n, 1);
+        assert(std::isnan(sum_n[0]));
     }}
 
     {{
@@ -598,7 +601,7 @@ int main() {{
         ts.engine.posterior();
         Differences<20> diff(t_a, t_b, min_branch_len(data.m));
         assert(!diff.part.empty());
-        vector<RatioEngine<20>::Patch> patches;
+        vector<TreeEngine<20>::Patch> patches;
         for (const auto& pt : diff.part) patches.push_back(pt.patch[1]);
         auto gs = ts.engine.gains(patches);
         assert(gs.size() == patches.size() && !gs.empty());

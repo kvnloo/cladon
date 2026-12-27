@@ -163,7 +163,7 @@ template<int S> Model<S> even(double alpha) {
 }
 // Fits everything that is free on the engine; returns the double-precision log likelihood.
 template<int S> double fitted(const Data<S>& data, Tree& t, Model<S>& m) {
-    RatioEngine<S> engine(data);
+    TreeEngine<S> engine(data);
     fit_parameters<S>([&](const Tree& a, const Model<S>& b, Stats<S>& z) { return engine.eval(a, b, z, S == 4); }, t, m, 1e-4, S == 4, 1e-7);
     return log_likelihood(data, t, m);
 }
@@ -242,10 +242,11 @@ int main() {
 }
 """
     plain = _run_cpp(cpp, "-D_GLIBCXX_ASSERTIONS", edit={
-        "cladon_ratio_engine.hpp": [('__builtin_cpu_supports("avx2") && __builtin_cpu_supports("popcnt")', "false"),
-                                    ("PIECE = (1 << 19) / (2 * sizeof(Message));", "PIECE = 3;"), ("from + 2 * g.E", "from + 5")],
-        "cladon_branch_support.hpp": [("constexpr size_t GROUP = size_t(1) << 25;", "constexpr size_t GROUP = 5000;"), ("engine.move.size() < 2 * (size_t)g.E", "engine.move.size() < 7")]})
-    assert _run_cpp(cpp) == plain
+        "cladon_tree_engine.hpp": [('__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")', "false"),
+                                   ("PIECE = (1 << 17) / (2 * (int)MSG);", "PIECE = 3;"), ("size_t room = 2 * (size_t)g.E;", "size_t room = 5;")],
+        "cladon_branch_support.hpp": [("constexpr size_t GROUP = size_t(1) << 22,", "constexpr size_t GROUP = 5000,"), ("last - next < 8 * (size_t)g.E", "last - next < 7")]})
+    half = _run_cpp(cpp, edit={"cladon_tree_engine.hpp": [('__builtin_cpu_supports("avx512f")', "false")]})
+    assert _run_cpp(cpp) == half == plain
 
 
 def test_a_branch_at_its_longest_length_does_not_block_the_others_cpp():
@@ -397,7 +398,7 @@ int main() {
     show(infer<20>(120, 150, evolve(rg, 120, 150, 20, 8), even<20>(0.7)));
 }
 """
-    everywhere = _run_cpp(cpp, edit={"cladon_tree_search.hpp": [("            if (skip(y, bound)) continue;\n", "")]})
+    everywhere = _run_cpp(cpp, edit={"cladon_parsimony.hpp": [("            if (skip(y, bound)) continue;\n", "")]})
     assert _run_cpp(cpp) == everywhere
 
 
@@ -425,12 +426,12 @@ template<int S> void check(std::mt19937_64& rg, int N, int M, int percent, int& 
     for (auto& e : other.edges) e.length = 0.01 + (rg() % 100) * 0.002;
     other.rebuild_adj();
     const Data<S> data(N, M, aln.data());
-    RatioEngine<S> engine(data);
+    TreeEngine<S> engine(data);
     const Tree* tree[2] = {&t, &other};
     for (int k = 0; k < 2; ++k) {
         const Tree &host = *tree[k], &guest = *tree[1 - k];
         const Differences<S> parts(host, guest, 1e-7);
-        std::vector<typename RatioEngine<S>::Patch> patch;
+        std::vector<typename TreeEngine<S>::Patch> patch;
         for (const auto& p : parts.part) patch.push_back(p.patch[1]);
         engine.set(host, m);
         engine.posterior();
@@ -541,3 +542,192 @@ int main() {
 """)
     assert len(out) == 8
     assert all(float(line.split()[1]) > 0 for line in out), out
+
+
+def test_default_tree_and_joint_support_do_not_depend_on_the_seed(monkeypatch):
+    """Both a local-optimum escape and the support calculation see the same data, not a random draw."""
+    rng = np.random.default_rng(652)
+    ancestor = rng.choice(DNA, 320)
+    groups = [_mutate(rng, ancestor, 0.12) for _ in range(5)]
+    records = [(f"t{i:02d}", _mutate(rng, groups[i // 6], 0.17)) for i in range(30)]
+    answers = []
+    for seed in (0, 1, 101, 202, 303, 404, 505):
+        monkeypatch.setenv("CLADON_SUPPORT_SEED", str(seed))
+        tree = _tree(records, "dna")
+        answers.append((tree.newick, tree.loglik))
+    assert len(set(answers)) == 1
+    supports = _splits(answers[0][0])
+    assert len(supports) == len(records) - 3
+    assert any(0.0 < z < 0.95 for z in supports.values())
+    assert any(z >= 0.95 for z in supports.values())
+
+
+def test_resampled_pattern_counts_conserve_the_alignment_length_cpp():
+    """The count table must keep even the low bit of a multiplicity above the binary32 integer limit."""
+    _run_cpp(r"""
+#include <cassert>
+#include <cstdint>
+#include "cladon_branch_support.hpp"
+using namespace cladon::pathml;
+int main() {
+    for (const auto& w : std::vector<std::vector<int>>{
+        {7, 2, 1, 3}, {1, 65534}, {1, 65535}, {1, 65536}, {16777217},
+        {24000001, 1, 1}, {1, 2, 24000003}, {2147483601, 1, 1}}) {
+        Resampling rs(w);
+        rs.hold(0);
+        const int64_t length = std::accumulate(w.begin(), w.end(), int64_t{});
+        for (int b = 0; b < DRAWS; ++b) {
+            int64_t sum = 0;
+            for (int k : rs.place) {
+                sum += k < 0 ? int64_t(rs.frequent[(size_t)~k * rs.WIDTH + b])
+                             : int64_t(rs.rare[(size_t)k * rs.WIDTH + b]);
+            }
+            assert(sum == length);
+        }
+    }
+}
+""")
+
+
+def test_quadrature_of_rare_events_and_streamed_rival_resolution_cpp():
+    """Compare to exact binomial absence probabilities and an independent full sort of all rivals."""
+    _run_cpp(r"""
+#include <cassert>
+#include <random>
+#include "cladon_tree_search.hpp"
+using namespace cladon::pathml;
+int main() {
+    for (int m : {37, 65537, 24000001}) for (int k : {1, 2, 3, 4}) {
+        const std::vector<int> w{k, m - k};
+        Resampling rs(w);
+        for (int panels : {1, 2, 4}) {
+            int absent = 0;
+            for (int j = 0; j < panels; ++j) {
+                rs.panel(j, panels);
+                rs.hold(0);
+                assert(rs.place[0] >= 0);
+                for (int b = 0; b < DRAWS; ++b) absent += rs.rare[(size_t)rs.place[0] * rs.WIDTH + b] == 0;
+            }
+            const double exact = std::exp(m * std::log1p(-double(k) / m));
+            assert(std::abs(absent - panels * DRAWS * exact) <= 0.5);
+        }
+    }
+    using Frontier = TreeSearch<4>::Frontier;
+    const double last = std::sqrt(2.0 * std::log(double(DRAWS)));
+    std::mt19937_64 rng(826);
+    for (int trial = 0; trial < 40; ++trial) {
+        std::vector<Frontier::Place> all;
+        for (int k = 0; k < 1024; ++k) {
+            const double z = trial == 0 ? 0.0 : trial == 1 ? (k < 8 ? 0.0 : last) : (int(rng() % 36) - 3) / 10.0;
+            all.emplace_back(z, k);
+        }
+        std::shuffle(all.begin(), all.end(), rng);
+        Frontier f;
+        f.clear(last);
+        for (auto [z, k] : all) f.offer(z, k);
+        std::vector<int> chosen, reference;
+        f.collect(chosen);
+        std::sort(all.begin(), all.end());
+        double amplitude = 1.0, mass = 1.0;
+        for (auto [z, k] : all) {
+            const double w = z <= 0.0 ? 1.0 : std::exp(-0.5 * z * z);
+            amplitude += std::sqrt(w);
+            mass += w;
+            if (amplitude * amplitude / mass > 2.0 * std::sqrt(double(DRAWS))) break;
+            reference.push_back(k);
+        }
+        assert(chosen == reference);
+    }
+}
+""")
+
+
+def test_weyl_cubic_quadrature_non_resonance_and_edge_guards_cpp():
+    """Verify cubic Weyl quadrature eliminates near-square resonance (k=200 -> q=39999..40003),
+    Frontier (-1.0, 49.0) reverse-edge tie invariance, Binomial(0,0), empty Resampling({}), and >INT_MAX overflow guard."""
+    _run_cpp(r"""
+#include <cassert>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+#include <vector>
+#include "cladon_tree_search.hpp"
+using namespace cladon::pathml;
+
+int main() {
+    // 1. Near-square Weyl non-resonance at k=200 (q = 39999, 40001 for 2-mut; q = 40001..40003 for 3-mut)
+    {
+        const int P = 40005;
+        std::vector<int> w(P, 1);
+        Resampling rs(w);
+        rs.panel(0, 1);
+        // Check joint absence probability of near-square pattern pair (39999, 40001) and triple (40001, 40002, 40003)
+        // Expected independent absence probability = exp(-2) ~ 0.13534 (pair) and exp(-3) ~ 0.04979 (triple)
+        std::vector<int> c_39999(DRAWS), c_40001(DRAWS), c_40002(DRAWS), c_40003(DRAWS);
+        for (int first = 0; first < P; first += rs.window) {
+            rs.hold(first);
+            const int end = std::min(P, first + rs.window);
+            auto grab = [&](int idx, std::vector<int>& dst) {
+                if (idx >= first && idx < end) {
+                    const int k = rs.place[idx];
+                    for (int b = 0; b < DRAWS; ++b)
+                        dst[b] = k < 0 ? rs.frequent[(size_t)~k * rs.WIDTH + b] : (int)rs.rare[(size_t)k * rs.WIDTH + b];
+                }
+            };
+            grab(39999, c_39999); grab(40001, c_40001); grab(40002, c_40002); grab(40003, c_40003);
+        }
+        int z2 = 0, z3 = 0;
+        for (int b = 0; b < DRAWS; ++b) {
+            if (c_39999[b] == 0 && c_40001[b] == 0) ++z2;
+            if (c_40001[b] == 0 && c_40002[b] == 0 && c_40003[b] == 0) ++z3;
+        }
+        const double p2 = (double)z2 / DRAWS, p3 = (double)z3 / DRAWS;
+        assert(std::abs(p2 - std::exp(-2.0)) < 0.04);
+        assert(std::abs(p3 - std::exp(-3.0)) < 0.04);
+    }
+
+    // 2. Frontier (-1.0, 49.0) reverse-edge 0.5-ULP tie invariance
+    {
+        using Frontier = TreeSearch<4>::Frontier;
+        const double sum = -1.0, sd = 49.0;
+        auto run_order = [&](const std::vector<int>& ids) {
+            Frontier f;
+            f.clear(std::sqrt(2.0 * std::log((double)DRAWS)));
+            for (int id : ids) {
+                if (sum >= 0.0) f.offer(sd > 0.0 ? -sum / sd : 0.0, id);
+                else if (sd > 0.0) f.offer(-sum / sd, id);
+            }
+            std::vector<int> out;
+            f.collect(out);
+            return out;
+        };
+        std::vector<int> fwd(128), rev(128);
+        for (int i = 0; i < 128; ++i) { fwd[i] = i; rev[i] = 127 - i; }
+        assert(run_order(fwd) == run_order(rev));
+    }
+
+    // 3. Binomial(0, 0), empty Resampling({}), and > INT_MAX overflow guard
+    {
+        Binomial b0(0, 0);
+        assert(std::isfinite(b0.odds) && std::isfinite(b0.log_zero));
+        std::vector<double> m;
+        assert(b0.quantile(0, 0.5, m) == 0);
+
+        std::vector<int> empty_w;
+        Resampling rs0(empty_w);
+        AlignedArray<float> y;
+        rs0.sum(nullptr, 2, y);
+        for (int j = 0; j < 2 * Resampling::WIDTH; ++j) assert(y.get()[j] == 0.0f);
+
+        bool threw = false;
+        try {
+            std::vector<int> big_w{std::numeric_limits<int>::max(), 1};
+            Resampling rs_big(big_w);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        assert(threw);
+    }
+    return 0;
+}
+""")

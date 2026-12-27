@@ -186,38 +186,314 @@ static inline void ctmc_mi_quadrature_nodes(
     t_far_out  = inv_rho(std::exp(-2.0));
 }
 
+// Unified Orientation-Preserving Product-Group S_6^K Homology Calibration (Zero Re-Encoding, Zero Moment-Matching):
+//   - Per-sequence 1D degree-3 Legendre log-probability detrending on q3 and qp (eliminates N->C encoder positional
+//     drift with zero re-encoding, zero diagonal H1 leakage, and exact struct_3di parity).
+//   - Off-diagonal (bu != bv) Karlin-Altschul lambda calibration on a deterministic <=128x128 stride grid.
+//   - Unified banded Pair-HMM forward logZ (half-width H = 256) with identical hard-seam M->M reset across the 5
+//     block boundaries of v for both identity and every permutation (un-cut u, zero cut-count asymmetry on tandem
+//     repeats, lossless bit-exact score-matrix cache when L1*L2 <= 4M, zero 4M discontinuity).
+//   - Exact finite product-group G = S_6^K exchangeability: R = (K == 1 ? 199 : 39) stratified distinct non-identity
+//     S_6 permutations per pair (+ identity at slot 0), yielding exact p = (1 + exceed) / (1 + N_MC) across all K >= 1
+//     with zero k=3->4 cliff and analytical H0 mean/sd strictly over non-identity slots 1..R.
+namespace {
+
+static void detrend_1d_prob(const float* in, float* out, int L, int C = 20) {
+    if (!in || L <= 0) return;
+    if (L < 6) { std::copy_n(in, (size_t)L * C, out); return; }
+    std::vector<double> b0(L, 1.0), b1(L), b2(L), b3(L);
+    for (int i = 0; i < L; ++i) {
+        double x = 2.0 * (double)i / (double)(L - 1) - 1.0;
+        b1[i] = x;
+        b2[i] = 0.5 * (3.0 * x * x - 1.0);
+        b3[i] = 0.5 * (5.0 * x * x * x - 3.0 * x);
+    }
+    auto orth = [&](std::vector<double>& v, const std::vector<double>& u) {
+        double dot = 0.0, uu = 0.0;
+        for (int i = 0; i < L; ++i) { dot += v[i] * u[i]; uu += u[i] * u[i]; }
+        if (uu > 1e-18) { double a = dot / uu; for (int i = 0; i < L; ++i) v[i] -= a * u[i]; }
+    };
+    auto norm = [&](std::vector<double>& v) {
+        double s = 0.0; for (int i = 0; i < L; ++i) s += v[i] * v[i];
+        s = std::sqrt(std::max(1e-18, s));
+        for (int i = 0; i < L; ++i) v[i] /= s;
+    };
+    norm(b0);
+    orth(b1, b0); norm(b1);
+    orth(b2, b0); orth(b2, b1); norm(b2);
+    orth(b3, b0); orth(b3, b1); orth(b3, b2); norm(b3);
+    std::vector<double> lq((size_t)L * C);
+    double c1[20]{}, c2[20]{}, c3[20]{};
+    for (int i = 0; i < L; ++i) {
+        const float* row = in + (size_t)i * C;
+        double* lrow = lq.data() + (size_t)i * C;
+        for (int c = 0; c < C; ++c) {
+            double v = std::log((double)std::max(row[c], 1e-7f));
+            lrow[c] = v;
+            c1[c] += b1[i] * v; c2[c] += b2[i] * v; c3[c] += b3[i] * v;
+        }
+    }
+    for (int i = 0; i < L; ++i) {
+        const double* lrow = lq.data() + (size_t)i * C;
+        float* orow = out + (size_t)i * C;
+        double mx = -1e300, tmp[20];
+        for (int c = 0; c < C; ++c) {
+            double v = lrow[c] - (b1[i] * c1[c] + b2[i] * c2[c] + b3[i] * c3[c]);
+            tmp[c] = v; if (v > mx) mx = v;
+        }
+        double sum = 0.0;
+        for (int c = 0; c < C; ++c) { tmp[c] = std::exp(tmp[c] - mx); sum += tmp[c]; }
+        double inv = 1.0 / std::max(1e-300, sum);
+        for (int c = 0; c < C; ++c) orow[c] = (float)(tmp[c] * inv);
+    }
+}
+
+struct HomologyPairScorer {
+    static constexpr int H_BAND = 256;
+    static constexpr int B_BLOCKS = 6;
+    int L1 = 0, L2 = 0, A_dim = 20;
+    bool use_3di = false, use_pssm = false, cache_S = false;
+    const uint8_t *aa1 = nullptr, *aa2 = nullptr;
+    const float *q3_1 = nullptr, *qp_1 = nullptr;
+    float w_seq = 1.0f, w_3di = 1.0f, w_pssm = 1.0f;
+    float l_d1 = 0.0f, l_e1 = 0.0f, l_d2 = 0.0f, l_e2 = 0.0f, l_mm = 0.0f, l_gm1 = 0.0f, l_gm2 = 0.0f;
+    float lam_n = 1.0f, lam_f = 1.0f;
+    std::vector<float> lMs_n, lMs_f, V3n, V3f, Vp, Sn_c, Sf_c;
+
+    inline void cell_scores_raw(int i, int j, float& sn, float& sf) const {
+        const uint8_t ai = aa1[i], bj = aa2[j];
+        sn = (ai < A_dim && bj < A_dim) ? lMs_n[(size_t)ai * A_dim + bj] : 0.0f;
+        sf = (ai < A_dim && bj < A_dim) ? lMs_f[(size_t)ai * A_dim + bj] : 0.0f;
+        if (use_3di) {
+            const float* q3i = q3_1 + (size_t)i * 20;
+            const float* vn = V3n.data() + (size_t)j * 20;
+            const float* vf = V3f.data() + (size_t)j * 20;
+            float dn = 0.0f, df = 0.0f;
+            for (int c = 0; c < 20; ++c) { dn += q3i[c] * vn[c]; df += q3i[c] * vf[c]; }
+            sn += w_3di * std::log(std::max(dn, 1e-12f));
+            sf += w_3di * std::log(std::max(df, 1e-12f));
+        }
+        if (use_pssm) {
+            const float* qpi = qp_1 + (size_t)i * 20;
+            const float* qpj = Vp.data() + (size_t)j * 20;
+            float dp = 0.0f;
+            for (int c = 0; c < 20; ++c) dp += qpi[c] * qpj[c];
+            float lp = w_pssm * std::log(std::max(dp, 1e-12f));
+            sn += lp; sf += lp;
+        }
+    }
+
+    void init(
+        int l1, int l2, const uint8_t* a1, const uint8_t* a2,
+        const float* q31, const float* q32, const float* qp1, const float* qp2,
+        int adim, const float* Mn, const float* Mf, const float* M3n, const float* M3f,
+        float ws, float w3, float wp, const PairHMMParams& prm,
+        bool force_stream = false
+    ) {
+        L1 = l1; L2 = l2; A_dim = adim; aa1 = a1; aa2 = a2; q3_1 = q31; qp_1 = qp1;
+        w_seq = ws; w_3di = w3; w_pssm = wp;
+        use_3di = (w3 > 0.0f && q31 && q32 && M3n && M3f);
+        use_pssm = (wp > 0.0f && qp1 && qp2 && adim == 20);
+        const float d1 = std::clamp(prm.delta1, 1e-5f, 0.24f);
+        const float d2 = std::clamp(prm.delta2, 1e-6f, 0.12f);
+        const float e1 = std::clamp(prm.eps1,   0.02f, 0.985f);
+        const float e2 = std::clamp(prm.eps2,   0.50f, 0.995f);
+        l_d1 = std::log(d1); l_e1 = std::log(e1);
+        l_d2 = std::log(d2); l_e2 = std::log(e2);
+        l_mm = std::log(std::max(0.05f, 1.0f - 2.0f * (d1 + d2)));
+        l_gm1 = std::log(std::max(0.01f, 1.0f - e1));
+        l_gm2 = std::log(std::max(0.01f, 1.0f - e2));
+        lMs_n.resize((size_t)adim * adim); lMs_f.resize((size_t)adim * adim);
+        for (int k = 0; k < adim * adim; ++k) {
+            lMs_n[k] = ws * std::log(std::max(Mn[k], 1e-12f));
+            lMs_f[k] = ws * std::log(std::max(Mf[k], 1e-12f));
+        }
+        if (use_3di) {
+            V3n.resize((size_t)L2 * 20); V3f.resize((size_t)L2 * 20);
+            for (int j = 0; j < L2; ++j) {
+                const float* qj = q32 + (size_t)j * 20;
+                float *vn = V3n.data() + (size_t)j * 20, *vf = V3f.data() + (size_t)j * 20;
+                for (int r = 0; r < 20; ++r) {
+                    const float *rn = M3n + r * 20, *rf = M3f + r * 20;
+                    float sn = 0.0f, sf = 0.0f;
+                    for (int c = 0; c < 20; ++c) { sn += rn[c] * qj[c]; sf += rf[c] * qj[c]; }
+                    vn[r] = sn; vf[r] = sf;
+                }
+            }
+        }
+        if (use_pssm) {
+            Vp.resize((size_t)L2 * 20);
+            for (int j = 0; j < L2; ++j) {
+                const float* qj = qp2 + (size_t)j * 20;
+                float* vj = Vp.data() + (size_t)j * 20;
+                for (int a = 0; a < 20; ++a) vj[a] = qj[a] * INV_PI_LG[a];
+            }
+        }
+        // Off-diagonal (bu != bv) Karlin-Altschul lambda calibration on deterministic <=128x128 stride grid
+        auto solve_ka = [](const std::vector<float>& vals) -> float {
+            if (vals.empty()) return 1.0f;
+            float mx = -1e30f; double mean = 0.0;
+            for (float v : vals) { if (v > mx) mx = v; mean += (double)v; }
+            mean /= (double)vals.size();
+            if (mx <= 1e-6f || mean >= -1e-6) return 1.0f;
+            double lo = 1e-4, hi = 20.0;
+            auto f_ka = [&](double lam) -> double {
+                double s = 0.0;
+                for (float v : vals) s += std::exp(std::min(40.0, lam * (double)v));
+                return s / (double)vals.size() - 1.0;
+            };
+            while (hi < 100.0 && f_ka(hi) < 0.0) hi *= 2.0;
+            if (f_ka(hi) < 0.0) return 1.0f;
+            for (int it = 0; it < 36; ++it) {
+                double mid = 0.5 * (lo + hi);
+                if (f_ka(mid) > 0.0) hi = mid; else lo = mid;
+            }
+            return (float)std::clamp(0.5 * (lo + hi), 0.1, 10.0);
+        };
+        const int su_st = std::max(1, L1 / 128), sv_st = std::max(1, L2 / 128);
+        std::vector<float> samp_n, samp_f;
+        samp_n.reserve(16384); samp_f.reserve(16384);
+        for (int i = 0; i < L1; i += su_st) {
+            const int bu = (int)(((int64_t)i * B_BLOCKS) / L1);
+            for (int j = 0; j < L2; j += sv_st) {
+                const int bv = (int)(((int64_t)j * B_BLOCKS) / L2);
+                if (bu == bv) continue;
+                float sn = 0.0f, sf = 0.0f;
+                cell_scores_raw(i, j, sn, sf);
+                samp_n.push_back(sn); samp_f.push_back(sf);
+            }
+        }
+        lam_n = solve_ka(samp_n);
+        lam_f = solve_ka(samp_f);
+
+        // Lossless bit-exact RAM cache for L1*L2 <= 4M (identical float values to streaming cell_scores_raw * lam!)
+        cache_S = (!force_stream && (size_t)L1 * (size_t)L2 <= 4000000ULL);
+        if (cache_S) {
+            Sn_c.resize((size_t)L1 * L2); Sf_c.resize((size_t)L1 * L2);
+            for (int i = 0; i < L1; ++i) {
+                float *snr = Sn_c.data() + (size_t)i * L2, *sfr = Sf_c.data() + (size_t)i * L2;
+                for (int j = 0; j < L2; ++j) {
+                    float sn = 0.0f, sf = 0.0f;
+                    cell_scores_raw(i, j, sn, sf);
+                    snr[j] = sn * lam_n; sfr[j] = sf * lam_f;
+                }
+            }
+        }
+    }
+
+    float eval(const int* cmap, const uint8_t* seam) const {
+        const float NEG_INF = -1e30f;
+        const int W = L2 + 1;
+        const double ratio = (double)L2 / (double)std::max(1, L1);
+        std::vector<float> M0n(W, NEG_INF), I10n(W, NEG_INF), D10n(W, NEG_INF), I20n(W, NEG_INF), D20n(W, NEG_INF);
+        std::vector<float> M1n(W, NEG_INF), I11n(W, NEG_INF), D11n(W, NEG_INF), I21n(W, NEG_INF), D21n(W, NEG_INF);
+        std::vector<float> M0f(W, NEG_INF), I10f(W, NEG_INF), D10f(W, NEG_INF), I20f(W, NEG_INF), D20f(W, NEG_INF);
+        std::vector<float> M1f(W, NEG_INF), I11f(W, NEG_INF), D11f(W, NEG_INF), I21f(W, NEG_INF), D21f(W, NEG_INF);
+        M0n[0] = M0f[0] = 0.0f;
+        const int jhi0 = std::min(L2, H_BAND);
+        for (int j = 1; j <= jhi0; ++j) {
+            D10n[j] = D10f[j] = fast_logaddexp(M0n[j - 1] + l_d1, D10n[j - 1] + l_e1);
+            D20n[j] = D20f[j] = fast_logaddexp(M0n[j - 1] + l_d2, D20n[j - 1] + l_e2);
+        }
+        int prev_jlo = 0, prev_jhi = jhi0;
+        for (int i = 1; i <= L1; ++i) {
+            const int ri = i - 1;
+            const int cen = (int)std::llround((double)i * ratio);
+            const int jlo = std::max(1, cen - H_BAND);
+            const int jhi = std::min(L2, cen + H_BAND);
+            const int cl0 = std::max(0, std::min(prev_jlo, jlo) - 1);
+            const int cl1 = std::min(L2, std::max(prev_jhi, jhi) + 1);
+            for (int j = cl0; j <= cl1; ++j) {
+                M1n[j] = I11n[j] = D11n[j] = I21n[j] = D21n[j] = NEG_INF;
+                M1f[j] = I11f[j] = D11f[j] = I21f[j] = D21f[j] = NEG_INF;
+            }
+            if (jlo == 1) {
+                I11n[0] = I11f[0] = fast_logaddexp(M0n[0] + l_d1, I10n[0] + l_e1);
+                I21n[0] = I21f[0] = fast_logaddexp(M0n[0] + l_d2, I20n[0] + l_e2);
+            }
+            const float* snr = cache_S ? (Sn_c.data() + (size_t)ri * L2) : nullptr;
+            const float* sfr = cache_S ? (Sf_c.data() + (size_t)ri * L2) : nullptr;
+            for (int j = jlo; j <= jhi; ++j) {
+                const int cj = cmap[j - 1];
+                float sn = 0.0f, sf = 0.0f;
+                if (cache_S) {
+                    sn = snr[cj]; sf = sfr[cj];
+                } else {
+                    cell_scores_raw(ri, cj, sn, sf);
+                    sn *= lam_n; sf *= lam_f;
+                }
+                const bool is_seam = (seam && seam[j - 1]);
+                float in_mn, in_mf;
+                // Zero-frameshift phase-matched domain-seam reset across block boundaries of v identically for identity & all perms:
+                // mask the single seam boundary emission and charge long-gap open l_d2 on M->M (zero frameshift, 0 new constants!).
+                if (is_seam) { sn = 0.0f; sf = 0.0f; }
+                const float mm_tr = is_seam ? l_d2 : l_mm;
+                in_mn = fast_logaddexp(fast_logaddexp(M0n[j - 1] + mm_tr, fast_logaddexp(I10n[j - 1] + l_gm1, D10n[j - 1] + l_gm1)),
+                                       fast_logaddexp(I20n[j - 1] + l_gm2, D20n[j - 1] + l_gm2));
+                in_mf = fast_logaddexp(fast_logaddexp(M0f[j - 1] + mm_tr, fast_logaddexp(I10f[j - 1] + l_gm1, D10f[j - 1] + l_gm1)),
+                                       fast_logaddexp(I20f[j - 1] + l_gm2, D20f[j - 1] + l_gm2));
+                M1n[j] = sn + in_mn;
+                I11n[j] = fast_logaddexp(M0n[j] + l_d1, I10n[j] + l_e1);
+                I21n[j] = fast_logaddexp(M0n[j] + l_d2, I20n[j] + l_e2);
+                D11n[j] = fast_logaddexp(M1n[j - 1] + l_d1, D11n[j - 1] + l_e1);
+                D21n[j] = fast_logaddexp(M1n[j - 1] + l_d2, D21n[j - 1] + l_e2);
+
+                M1f[j] = sf + in_mf;
+                I11f[j] = fast_logaddexp(M0f[j] + l_d1, I10f[j] + l_e1);
+                I21f[j] = fast_logaddexp(M0f[j] + l_d2, I20f[j] + l_e2);
+                D11f[j] = fast_logaddexp(M1f[j - 1] + l_d1, D11f[j - 1] + l_e1);
+                D21f[j] = fast_logaddexp(M1f[j - 1] + l_d2, D21f[j - 1] + l_e2);
+            }
+            std::swap(M0n, M1n); std::swap(I10n, I11n); std::swap(D10n, D11n); std::swap(I20n, I21n); std::swap(D20n, D21n);
+            std::swap(M0f, M1f); std::swap(I10f, I11f); std::swap(D10f, D11f); std::swap(I20f, I21f); std::swap(D20f, D21f);
+            prev_jlo = jlo; prev_jhi = jhi;
+        }
+        const float ln = fast_logaddexp(fast_logaddexp(M0n[L2], fast_logaddexp(I10n[L2], D10n[L2])), fast_logaddexp(I20n[L2], D20n[L2]));
+        const float lf = fast_logaddexp(fast_logaddexp(M0f[L2], fast_logaddexp(I10f[L2], D10f[L2])), fast_logaddexp(I20f[L2], D20f[L2]));
+        return fast_logaddexp(ln, lf) - 0.69314718f;
+    }
+};
+
+static inline uint64_t hom_splitmix64(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+} // anonymous namespace
+
 int cladon_score_forward_block_null(
     int n_pairs,
     const int* u_ids, const int* v_ids,
     const int64_t* offsets,
     const uint8_t* aa_flat,
     const float* q3di_flat,
-    const float* zperp_f32,
-    const uint16_t* zperp_f16,
     const float* qpssm_flat,
     int A_dim,
     const double* pi_seq, const double* ev_seq, const double* U_seq, const double* Uinv_seq,
     const double* pi_3di, const double* ev_3di, const double* U_3di, const double* Uinv_3di,
-    int D_emb,
-    float rho_3di, float w_seq, float w_3di, float w_emb, float w_pssm,
+    float rho_3di, float w_seq, float w_3di, float w_pssm,
     float d1, float e1, float d2, float e2,
-    int mode,
     float* out_real,
     float* out_null,
-    float* out_stats4
+    double* out_stats4
 ) {
     if (n_pairs <= 0) {
-        if (out_stats4) { out_stats4[0] = 1.0f; out_stats4[1] = 0.0f; out_stats4[2] = 0.0f; out_stats4[3] = 0.0f; }
+        if (out_stats4) { out_stats4[0] = 1.0; out_stats4[1] = 0.0; out_stats4[2] = 0.0; out_stats4[3] = 0.0; }
         return 0;
     }
-    bool is_dna = (A_dim == 4);
+    if (out_real) std::fill_n(out_real, n_pairs, 0.0f);
+    if (out_null) std::fill_n(out_null, n_pairs, 0.0f);
+
+    const bool is_dna = (A_dim == 4);
     CTMCEigen m_seq, m_3di;
     m_seq.S = A_dim;
     m_seq.pi.assign(pi_seq, pi_seq + A_dim);
     m_seq.evals.assign(ev_seq, ev_seq + A_dim);
     m_seq.U.assign(U_seq, U_seq + A_dim * A_dim);
     m_seq.Uinv.assign(Uinv_seq, Uinv_seq + A_dim * A_dim);
-    if (q3di_flat && pi_3di) {
+    if (q3di_flat && pi_3di && !is_dna) {
         m_3di.S = 20;
         m_3di.pi.assign(pi_3di, pi_3di + 20);
         m_3di.evals.assign(ev_3di, ev_3di + 20);
@@ -229,17 +505,13 @@ int cladon_score_forward_block_null(
     std::vector<float> M_seq_n, M_seq_f, M_3di_n, M_3di_f;
     compute_M_ratio(m_seq, t_near, M_seq_n);
     compute_M_ratio(m_seq, t_far,  M_seq_f);
-    if (q3di_flat && pi_3di) {
+    if (q3di_flat && pi_3di && !is_dna) {
         compute_M_ratio(m_3di, rho_3di * t_near, M_3di_n);
         compute_M_ratio(m_3di, rho_3di * t_far,  M_3di_f);
     }
     PairHMMParams prm{d1, e1, d2, e2};
 
-    auto make_blocks = [](int L, int B, int* cuts) {
-        for (int b = 0; b <= B; ++b) cuts[b] = (b * L) / B;
-    };
-    // Exclude sequences with < 5 canonical residues or homopolymers (every permutation is identical,
-    // so pLM positional-encoding residuals must not create spurious permutation differences).
+    // Exclude sequences with < 5 canonical residues or homopolymers (matching _is_homology_testable in engine.py).
     auto is_untestable = [&](const uint8_t* a, int L) -> bool {
         if (L < 5) return true;
         int n_valid_res = 0;
@@ -255,277 +527,168 @@ int cladon_score_forward_block_null(
         return true;
     };
 
-    // Helper for long pairs (Lu*Lv > 4M) using banded forward-backward without dense allocation
-    auto score_long_perm = [&](int u, int v, const int* perm, int B) -> float {
-        int64_t su = offsets[u], sv = offsets[v];
-        int Lu = (int)(offsets[u + 1] - su), Lv = (int)(offsets[v + 1] - sv);
-        int cuts[8];
-        make_blocks(Lv, B, cuts);
-        std::vector<uint8_t> aa2_p(Lv);
-        std::vector<float> q3_2_p, qp_2_p, z32_2_p;
-        std::vector<uint16_t> z16_2_p;
-        if (q3di_flat) q3_2_p.resize((size_t)Lv * 20);
-        if (qpssm_flat) qp_2_p.resize((size_t)Lv * 20);
-        if (zperp_f32 && D_emb > 0) z32_2_p.resize((size_t)Lv * D_emb);
-        if (zperp_f16 && D_emb > 0) z16_2_p.resize((size_t)Lv * D_emb);
-        int dst = 0;
-        for (int b = 0; b < B; ++b) {
-            int pb = perm[b];
-            for (int j = cuts[pb]; j < cuts[pb + 1]; ++j, ++dst) {
-                aa2_p[dst] = aa_flat[sv + j];
-                if (q3di_flat) std::memcpy(q3_2_p.data() + (size_t)dst * 20, q3di_flat + (size_t)(sv + j) * 20, 20 * sizeof(float));
-                if (qpssm_flat) std::memcpy(qp_2_p.data() + (size_t)dst * 20, qpssm_flat + (size_t)(sv + j) * 20, 20 * sizeof(float));
-                if (!z32_2_p.empty()) std::memcpy(z32_2_p.data() + (size_t)dst * D_emb, zperp_f32 + (size_t)(sv + j) * D_emb, (size_t)D_emb * sizeof(float));
-                if (!z16_2_p.empty()) std::memcpy(z16_2_p.data() + (size_t)dst * D_emb, zperp_f16 + (size_t)(sv + j) * D_emb, (size_t)D_emb * sizeof(uint16_t));
-            }
+    static constexpr int B = HomologyPairScorer::B_BLOCKS;
+    std::vector<std::array<int, B>> all_s6;
+    all_s6.reserve(720);
+    {
+        std::array<int, B> p = {0, 1, 2, 3, 4, 5};
+        do { all_s6.push_back(p); } while (std::next_permutation(p.begin(), p.end()));
+    } // all_s6[0] == identity {0, 1, 2, 3, 4, 5}
+
+    std::vector<HomologyPairScorer> scorers(n_pairs);
+    std::vector<std::vector<float>> q3u_s(n_pairs), q3v_s(n_pairs), qpu_s(n_pairs), qpv_s(n_pairs);
+    std::vector<std::array<int, B + 1>> cv_s(n_pairs);
+    std::vector<int> valid_p(n_pairs, 0);
+
+    #pragma omp parallel for schedule(dynamic)
+    for (int idx = 0; idx < n_pairs; ++idx) {
+        const int u = u_ids[idx], v = v_ids[idx];
+        const int64_t su0 = offsets[u], sv0 = offsets[v];
+        const int Lu = (int)(offsets[u + 1] - su0), Lv = (int)(offsets[v + 1] - sv0);
+        if (is_untestable(aa_flat + su0, Lu) || is_untestable(aa_flat + sv0, Lv)) continue;
+        const bool has_plm = (!is_dna && (q3di_flat != nullptr || qpssm_flat != nullptr));
+        const int tu = has_plm ? std::min(10, std::max(0, (Lu - 40) / 4)) : 0;
+        const int tv = has_plm ? std::min(10, std::max(0, (Lv - 40) / 4)) : 0;
+        const int L1 = Lu - 2 * tu, L2 = Lv - 2 * tv;
+        if (L1 < 5 || L2 < 5) continue;
+        const int64_t su = su0 + tu, sv = sv0 + tv;
+        if (has_plm && q3di_flat && w_3di > 0.0f) {
+            q3u_s[idx].resize((size_t)L1 * 20); q3v_s[idx].resize((size_t)L2 * 20);
+            detrend_1d_prob(q3di_flat + (size_t)su * 20, q3u_s[idx].data(), L1, 20);
+            detrend_1d_prob(q3di_flat + (size_t)sv * 20, q3v_s[idx].data(), L2, 20);
         }
-        SparsePost spn = run_adaptive_pair_hmm(
-            Lu, Lv, aa_flat + su, aa2_p.data(),
-            q3di_flat ? (q3di_flat + (size_t)su * 20) : nullptr, q3di_flat ? q3_2_p.data() : nullptr,
-            zperp_f32 ? (zperp_f32 + (size_t)su * D_emb) : nullptr, z32_2_p.empty() ? nullptr : z32_2_p.data(),
-            zperp_f16 ? (zperp_f16 + (size_t)su * D_emb) : nullptr, z16_2_p.empty() ? nullptr : z16_2_p.data(),
-            qpssm_flat ? (qpssm_flat + (size_t)su * 20) : nullptr, qpssm_flat ? qp_2_p.data() : nullptr,
-            M_seq_n.data(), A_dim, M_3di_n.empty() ? nullptr : M_3di_n.data(), D_emb,
-            w_seq, w_3di, w_emb, w_pssm, prm, 1e-2f, false, nullptr, nullptr, nullptr, nullptr, false
+        if (has_plm && qpssm_flat && w_pssm > 0.0f) {
+            qpu_s[idx].resize((size_t)L1 * 20); qpv_s[idx].resize((size_t)L2 * 20);
+            detrend_1d_prob(qpssm_flat + (size_t)su * 20, qpu_s[idx].data(), L1, 20);
+            detrend_1d_prob(qpssm_flat + (size_t)sv * 20, qpv_s[idx].data(), L2, 20);
+        }
+        scorers[idx].init(
+            L1, L2, aa_flat + su, aa_flat + sv,
+            q3u_s[idx].empty() ? nullptr : q3u_s[idx].data(),
+            q3v_s[idx].empty() ? nullptr : q3v_s[idx].data(),
+            qpu_s[idx].empty() ? nullptr : qpu_s[idx].data(),
+            qpv_s[idx].empty() ? nullptr : qpv_s[idx].data(),
+            A_dim, M_seq_n.data(), M_seq_f.data(),
+            M_3di_n.empty() ? nullptr : M_3di_n.data(),
+            M_3di_f.empty() ? nullptr : M_3di_f.data(),
+            w_seq, is_dna ? 0.0f : w_3di, is_dna ? 0.0f : w_pssm, prm
         );
-        return spn.logZ;
-    };
-
-    if (mode == 1) {
-        // 4 deterministic B=5 derangements (no fixed point, forward orientation preserved!)
-        static constexpr int DER5[4][5] = {
-            {2, 4, 0, 3, 1},
-            {3, 0, 4, 1, 2},
-            {4, 2, 0, 1, 3},
-            {1, 3, 4, 0, 2},
-        };
-        static constexpr int ID5[5] = {0, 1, 2, 3, 4};
-        #pragma omp parallel for schedule(dynamic)
-        for (int idx = 0; idx < n_pairs; ++idx) {
-            int u = u_ids[idx], v = v_ids[idx];
-            int64_t su = offsets[u], sv = offsets[v];
-            int Lu = (int)(offsets[u + 1] - su), Lv = (int)(offsets[v + 1] - sv);
-            if (is_untestable(aa_flat + su, Lu) || is_untestable(aa_flat + sv, Lv)) {
-                out_real[idx] = 0.0f;
-                if (out_null) out_null[idx] = 0.0f;
-                continue;
-            }
-            // Symmetric terminal trim for protein pLM features removes sharp <cls>/<eos> boundary spikes
-            bool has_plm = (!is_dna && (q3di_flat || zperp_f32 || zperp_f16 || qpssm_flat));
-            int tu = has_plm ? std::min(10, std::max(0, (Lu - 15) / 4)) : 0;
-            int tv = has_plm ? std::min(10, std::max(0, (Lv - 15) / 4)) : 0;
-            int64_t su_t = su + tu, sv_t = sv + tv;
-            int Lu_t = Lu - 2 * tu, Lv_t = Lv - 2 * tv;
-            if ((size_t)Lu_t * (size_t)Lv_t <= 4000000ULL) {
-                SharedEdgeChannels sh;
-                build_shared_edge_channels(
-                    Lu_t, Lv_t,
-                    zperp_f32 ? (zperp_f32 + (size_t)su_t * D_emb) : nullptr,
-                    zperp_f32 ? (zperp_f32 + (size_t)sv_t * D_emb) : nullptr,
-                    zperp_f16 ? (zperp_f16 + (size_t)su_t * D_emb) : nullptr,
-                    zperp_f16 ? (zperp_f16 + (size_t)sv_t * D_emb) : nullptr,
-                    qpssm_flat ? (qpssm_flat + (size_t)su_t * 20) : nullptr,
-                    qpssm_flat ? (qpssm_flat + (size_t)sv_t * 20) : nullptr,
-                    A_dim, D_emb, w_emb > 0.0f, w_pssm > 0.0f, false, sh
-                );
-                BandedScores Sn, Sf;
-                compute_multichannel_scores_banded(
-                    Lu_t, Lv_t, aa_flat + su_t, aa_flat + sv_t,
-                    q3di_flat ? (q3di_flat + (size_t)su_t * 20) : nullptr,
-                    q3di_flat ? (q3di_flat + (size_t)sv_t * 20) : nullptr,
-                    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                    M_seq_n.data(), A_dim, M_3di_n.empty() ? nullptr : M_3di_n.data(), D_emb,
-                    w_seq, w_3di, w_emb, w_pssm, true, false, 0, 0, 0, Sn, &sh, false
-                );
-                compute_multichannel_scores_banded(
-                    Lu_t, Lv_t, aa_flat + su_t, aa_flat + sv_t,
-                    q3di_flat ? (q3di_flat + (size_t)su_t * 20) : nullptr,
-                    q3di_flat ? (q3di_flat + (size_t)sv_t * 20) : nullptr,
-                    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                    M_seq_f.data(), A_dim, M_3di_f.empty() ? nullptr : M_3di_f.data(), D_emb,
-                    w_seq, w_3di, w_emb, w_pssm, true, false, 0, 0, 0, Sf, &sh, false
-                );
-                if (has_plm) {
-                    legendre_detrend_score_matrix(Sn.vals.data(), Lu_t, Lv_t, 3);
-                    legendre_detrend_score_matrix(Sf.vals.data(), Lu_t, Lv_t, 3);
-                }
-                int cuts[6]; make_blocks(Lv_t, 5, cuts);
-                auto eval_p = [&](const int* perm) -> float {
-                    int bs[5], bl[5];
-                    for (int b = 0; b < 5; ++b) { bs[b] = cuts[perm[b]]; bl[b] = cuts[perm[b] + 1] - cuts[perm[b]]; }
-                    float ln = forward_logz_block_perm(Sn, bs, bl, 5, prm);
-                    float lf = forward_logz_block_perm(Sf, bs, bl, 5, prm);
-                    if (!std::isfinite(ln) && !std::isfinite(lf)) return 0.0f;
-                    if (!std::isfinite(ln)) return lf;
-                    if (!std::isfinite(lf)) return ln;
-                    float res_lz = fast_logaddexp(ln, lf) - 0.69314718f;
-                    return std::isfinite(res_lz) ? res_lz : 0.0f;
-                };
-                out_real[idx] = eval_p(ID5);
-                if (out_null) {
-                    double s = 0.0;
-                    for (int d = 0; d < 4; ++d) s += (double)eval_p(DER5[d]);
-                    out_null[idx] = (float)(0.25 * s);
-                }
-            } else {
-                out_real[idx] = score_long_perm(u, v, ID5, 5);
-                if (out_null) {
-                    double s = 0.0;
-                    for (int d = 0; d < 4; ++d) s += (double)score_long_perm(u, v, DER5[d], 5);
-                    out_null[idx] = (float)(0.25 * s);
-                }
-            }
-        }
-        return 0;
+        for (int b = 0; b <= B; ++b) cv_s[idx][b] = (b * L2) / B;
+        valid_p[idx] = 1;
     }
 
-    // mode == 0: Exact sequential Phipson-Smyth forward block-permutation test for small N (1..7)
-    // Generate all 119 non-identity permutations of {0, 1, 2, 3, 4} in deterministic shuffled order.
-    std::vector<std::array<int, 5>> perms;
-    perms.reserve(119);
-    std::array<int, 5> p_cur = {0, 1, 2, 3, 4};
-    while (std::next_permutation(p_cur.begin(), p_cur.end())) {
-        perms.push_back(p_cur);
-    }
-    // Deterministic Fisher-Yates shuffle using splitmix64 with fixed constant seed (exact permutation invariance)
-    uint64_t rng_st = 0x9e3779b97f4a7c15ULL;
-    auto next_u64 = [&]() -> uint64_t {
-        uint64_t z = (rng_st += 0x9e3779b97f4a7c15ULL);
-        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
-        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
-        return z ^ (z >> 31);
-    };
-    for (size_t i = perms.size() - 1; i > 0; --i) {
-        size_t j = (size_t)(next_u64() % (i + 1));
-        std::swap(perms[i], perms[j]);
-    }
-
-    // Precompute score matrices once for all full pairs (L1*L2 <= 4M)
-    std::vector<bool> is_full_p(n_pairs, false);
-    std::vector<bool> valid_p(n_pairs, false);
-    std::vector<BandedScores> Sn_vec(n_pairs), Sf_vec(n_pairs);
     int n_valid = 0;
-    for (int idx = 0; idx < n_pairs; ++idx) {
-        int u = u_ids[idx], v = v_ids[idx];
-        int Lu = (int)(offsets[u + 1] - offsets[u]), Lv = (int)(offsets[v + 1] - offsets[v]);
-        if (is_untestable(aa_flat + offsets[u], Lu) || is_untestable(aa_flat + offsets[v], Lv)) continue;
-        valid_p[idx] = true;
-        n_valid++;
-        bool has_plm = (!is_dna && (q3di_flat || zperp_f32 || zperp_f16 || qpssm_flat));
-        int tu = has_plm ? std::min(10, std::max(0, (Lu - 15) / 4)) : 0;
-        int tv = has_plm ? std::min(10, std::max(0, (Lv - 15) / 4)) : 0;
-        int Lu_t = Lu - 2 * tu, Lv_t = Lv - 2 * tv;
-        if ((size_t)Lu_t * (size_t)Lv_t <= 4000000ULL) {
-            is_full_p[idx] = true;
-            int64_t su_t = offsets[u] + tu, sv_t = offsets[v] + tv;
-            SharedEdgeChannels sh;
-            build_shared_edge_channels(
-                Lu_t, Lv_t,
-                zperp_f32 ? (zperp_f32 + (size_t)su_t * D_emb) : nullptr,
-                zperp_f32 ? (zperp_f32 + (size_t)sv_t * D_emb) : nullptr,
-                zperp_f16 ? (zperp_f16 + (size_t)su_t * D_emb) : nullptr,
-                zperp_f16 ? (zperp_f16 + (size_t)sv_t * D_emb) : nullptr,
-                qpssm_flat ? (qpssm_flat + (size_t)su_t * 20) : nullptr,
-                qpssm_flat ? (qpssm_flat + (size_t)sv_t * 20) : nullptr,
-                A_dim, D_emb, w_emb > 0.0f, w_pssm > 0.0f, false, sh
-            );
-            compute_multichannel_scores_banded(
-                Lu_t, Lv_t, aa_flat + su_t, aa_flat + sv_t,
-                q3di_flat ? (q3di_flat + (size_t)su_t * 20) : nullptr,
-                q3di_flat ? (q3di_flat + (size_t)sv_t * 20) : nullptr,
-                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                M_seq_n.data(), A_dim, M_3di_n.empty() ? nullptr : M_3di_n.data(), D_emb,
-                w_seq, w_3di, w_emb, w_pssm, true, false, 0, 0, 0, Sn_vec[idx], &sh, false
-            );
-            compute_multichannel_scores_banded(
-                Lu_t, Lv_t, aa_flat + su_t, aa_flat + sv_t,
-                q3di_flat ? (q3di_flat + (size_t)su_t * 20) : nullptr,
-                q3di_flat ? (q3di_flat + (size_t)sv_t * 20) : nullptr,
-                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                M_seq_f.data(), A_dim, M_3di_f.empty() ? nullptr : M_3di_f.data(), D_emb,
-                w_seq, w_3di, w_emb, w_pssm, true, false, 0, 0, 0, Sf_vec[idx], &sh, false
-            );
-            if (has_plm) {
-                legendre_detrend_score_matrix(Sn_vec[idx].vals.data(), Lu_t, Lv_t, 3);
-                legendre_detrend_score_matrix(Sf_vec[idx].vals.data(), Lu_t, Lv_t, 3);
-            }
-        }
-    }
+    for (int idx = 0; idx < n_pairs; ++idx) n_valid += valid_p[idx];
     if (n_valid == 0) {
-        if (out_stats4) { out_stats4[0] = 1.0f; out_stats4[1] = 0.0f; out_stats4[2] = 0.0f; out_stats4[3] = 0.0f; }
+        if (out_stats4) { out_stats4[0] = 1.0; out_stats4[1] = 0.0; out_stats4[2] = 0.0; out_stats4[3] = 0.0; }
         return 0;
     }
 
-    auto eval_pair_perm = [&](int idx, const int* perm) -> float {
-        if (!valid_p[idx]) return 0.0f;
-        int u = u_ids[idx], v = v_ids[idx];
-        if (is_full_p[idx]) {
-            int cuts[6]; make_blocks(Sn_vec[idx].L2, 5, cuts);
-            int bs[5], bl[5];
-            for (int b = 0; b < 5; ++b) { bs[b] = cuts[perm[b]]; bl[b] = cuts[perm[b] + 1] - cuts[perm[b]]; }
-            float ln = forward_logz_block_perm(Sn_vec[idx], bs, bl, 5, prm);
-            float lf = forward_logz_block_perm(Sf_vec[idx], bs, bl, 5, prm);
-            return fast_logaddexp(ln, lf) - 0.69314718f;
+    auto eval_pair_perm = [&](int idx, const std::array<int, B>& pv) -> double {
+        const int L2 = scorers[idx].L2;
+        std::vector<int> cmap(L2);
+        std::vector<uint8_t> seam(L2, 0);
+        int pos = 0;
+        bool started = false;
+        for (int b = 0; b < B; ++b) {
+            const int j0 = cv_s[idx][pv[b]], j1 = cv_s[idx][pv[b] + 1];
+            if (j1 <= j0) continue;
+            if (started && pos < L2) seam[pos] = 1;
+            started = true;
+            for (int j = j0; j < j1; ++j) cmap[pos++] = j;
         }
-        return score_long_perm(u, v, perm, 5);
+        return (double)scorers[idx].eval(cmap.data(), seam.data());
     };
 
-    static constexpr int ID5[5] = {0, 1, 2, 3, 4};
-    double t_id = 0.0;
+    // Smooth constant-work exact product-group S_6^K lattice across all K >= 1:
+    //   K=1 -> R=199 (200 exact perms, p_min=0.005); K=2 -> R=99 (10k pts); K=3 -> R=66 (300k pts); K>=13 -> R=15 (16^K >= 4.5e15 pts!).
+    const int R = std::clamp(199 / n_valid, 15, 199);
+    std::vector<std::vector<double>> tbl(n_pairs, std::vector<double>(R + 1, 0.0));
+
+    // Precompute deterministic per-pair permutation schedule and flatten across all (idx, slot) tasks
+    // so OpenMP scales linearly across all CPU cores even at K == 1 (0-ULP 1t == 4t == 8t parity!).
+    struct HomTask { int idx; int slot; int perm_id; };
+    std::vector<HomTask> tasks;
+    tasks.reserve((size_t)n_valid * (size_t)(R + 1));
+    std::vector<int> perm_ids(719);
     for (int idx = 0; idx < n_pairs; ++idx) {
-        float sc = eval_pair_perm(idx, ID5);
-        out_real[idx] = sc;
-        t_id += (double)sc;
+        if (!valid_p[idx]) continue;
+        tasks.push_back({idx, 0, 0});
+        for (int j = 0; j < 719; ++j) perm_ids[j] = j + 1;
+        const uint64_t st = hom_splitmix64((uint64_t)idx * 0x517cc1b727220a95ULL ^ 0xabcdef123456789ULL);
+        for (int r = 0; r < R; ++r) {
+            const int pick = r + (int)(hom_splitmix64(st + (uint64_t)r) % (uint64_t)(719 - r));
+            std::swap(perm_ids[r], perm_ids[pick]);
+            tasks.push_back({idx, r + 1, perm_ids[r]});
+        }
+    }
+    const int n_tasks = (int)tasks.size();
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (int t = 0; t < n_tasks; ++t) {
+        const auto& tk = tasks[t];
+        tbl[tk.idx][tk.slot] = eval_pair_perm(tk.idx, all_s6[tk.perm_id]);
+    }
+    for (int idx = 0; idx < n_pairs; ++idx) {
+        if (!valid_p[idx]) continue;
+        if (out_real) out_real[idx] = (float)tbl[idx][0];
+        if (out_null) {
+            double mean_null = 0.0;
+            for (int r = 0; r < R; ++r) mean_null += tbl[idx][r + 1];
+            out_null[idx] = (float)(mean_null / (double)R);
+        }
     }
 
-    // Evaluate permutations in parallel chunks of 16 so unrelated pairs stop after the very first chunk!
-    std::vector<double> null_vals;
-    null_vals.reserve(119);
-    int n_ge = 0;
-    int k_eval = 0;
-    const int n_perms = (int)perms.size();
-    bool any_long = false;
-    for (int idx = 0; idx < n_pairs; ++idx) if (valid_p[idx] && !is_full_p[idx]) any_long = true;
-    int chunk = any_long ? 4 : 16;
-    int min_k = any_long ? 4 : 16;
+    // Sequential accumulation in exact pair index order 0..n_pairs-1 (bit-exact across any OpenMP thread count!).
+    double s_obs = 0.0, mu = 0.0, var = 0.0;
+    int first_valid = -1;
+    for (int idx = 0; idx < n_pairs; ++idx) {
+        if (!valid_p[idx]) continue;
+        if (first_valid < 0) first_valid = idx;
+        s_obs += tbl[idx][0];
+        double m = 0.0;
+        for (int r = 1; r <= R; ++r) m += tbl[idx][r];
+        m /= (double)R;
+        double v = 0.0;
+        for (int r = 1; r <= R; ++r) { double d = tbl[idx][r] - m; v += d * d; }
+        v /= (double)std::max(1, R - 1);
+        mu += m;
+        var += v;
+    }
 
-    for (int st = 0; st < n_perms; st += chunk) {
-        int en = std::min(n_perms, st + chunk);
-        int cnt = en - st;
-        std::vector<double> cvals(cnt, 0.0);
-        #pragma omp parallel for schedule(dynamic) if (cnt >= 4)
-        for (int ci = 0; ci < cnt; ++ci) {
-            int pi_base = st + ci;
-            double s = 0.0;
-            for (int idx = 0; idx < n_pairs; ++idx) {
-                int pi_use = (pi_base + idx * 37) % n_perms;
-                s += (double)eval_pair_perm(idx, perms[pi_use].data());
+    const int N_MC = (n_valid == 1) ? R : 999;
+    int exceed = 0;
+    for (int g = 0; g < N_MC; ++g) {
+        double sg = 0.0;
+        if (n_valid == 1) {
+            sg = tbl[first_valid][g + 1];
+        } else {
+            // Draw uniformly from {0..R}^n_valid \ {(0,...,0)} (exact finite-group null excluding identity tuple!)
+            for (uint64_t attempt = 0; ; ++attempt) {
+                sg = 0.0;
+                bool all_zero = true;
+                for (int idx = 0; idx < n_pairs; ++idx) {
+                    if (!valid_p[idx]) continue;
+                    const uint64_t h = hom_splitmix64((((uint64_t)g + attempt * 1009ULL) << 16) ^ ((uint64_t)idx * 0x9e3779b97f4a7c15ULL) ^ 0x77777777ULL);
+                    const int slot = (int)(h % (uint64_t)(R + 1));
+                    if (slot != 0) all_zero = false;
+                    sg += tbl[idx][slot];
+                }
+                if (!all_zero) break;
             }
-            cvals[ci] = s;
         }
-        for (int ci = 0; ci < cnt; ++ci) {
-            null_vals.push_back(cvals[ci]);
-            if (cvals[ci] >= t_id - 1e-4) n_ge++;
-            k_eval++;
-        }
-        // Since p_min = 1/120 < 0.01 and 2/120 = 0.0167 >= 0.01, a single n_ge >= 1 guarantees p >= 0.01!
-        if (n_ge >= 1 && k_eval >= min_k) break;
+        if (sg >= s_obs - 1e-9) exceed++;
     }
 
-    double p_val = (double)(1 + n_ge) / (double)(1 + k_eval);
-    double mu = 0.0;
-    for (double v : null_vals) mu += v;
-    mu /= std::max(1, k_eval);
-    double var = 0.0;
-    for (double v : null_vals) { double d = v - mu; var += d * d; }
-    double sd = (k_eval > 1) ? std::sqrt(var / (double)(k_eval - 1)) : 0.0;
-    double z_val = (sd < 1e-6) ? ((std::fabs(t_id - mu) < 1e-4) ? 0.0 : ((t_id > mu) ? 100.0 : -100.0))
-                               : ((t_id - mu) / sd);
+    const double p_val = (double)(1 + exceed) / (double)(1 + N_MC);
+    const double sd = std::sqrt(std::max(0.0, var));
+    const double z_val = (sd < 1e-6)
+        ? ((std::fabs(s_obs - mu) < 1e-4) ? 0.0 : ((s_obs > mu) ? 100.0 : -100.0))
+        : ((s_obs - mu) / sd);
     if (out_stats4) {
-        out_stats4[0] = (float)p_val;
-        out_stats4[1] = (float)z_val;
-        out_stats4[2] = (float)mu;
-        out_stats4[3] = (float)sd;
+        out_stats4[0] = p_val;
+        out_stats4[1] = z_val;
+        out_stats4[2] = mu;
+        out_stats4[3] = sd;
     }
     return 0;
 }
@@ -1685,6 +1848,16 @@ int cladon_msa_copy_result(int32_t* out_aln_pos, float* out_col_gamma) {
     if (out_col_gamma && !g_last_msa.col_gamma.empty())
         std::memcpy(out_col_gamma, g_last_msa.col_gamma.data(), g_last_msa.col_gamma.size() * sizeof(float));
     return 0;
+}
+
+// Index distinct alignment columns and integer multiplicities (preserving separate gap & ambiguity codes 0..21).
+int cladon_column_classes(int n, int m, const uint8_t* raw, int* index, int* counts) {
+    if (n <= 0 || m <= 0 || !raw || !index || !counts) return -1;
+    try {
+        return cladon::pathml::column_classes<21>(n, m, raw, index, counts);
+    } catch (const std::exception&) {
+        return -1;
+    }
 }
 
 // Maximum-likelihood tree with branch supports. Nucleotide and protein alignments of every size take the same search

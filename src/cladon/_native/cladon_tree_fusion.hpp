@@ -5,29 +5,23 @@
 // Splits that both trees have cut them into corresponding parts. Between parts that differ nothing is shared but the edges on their
 // border, so either tree's version of a part fits into the other tree, and every part can be judged by itself.
 // =================================================================================================
-#include "cladon_ratio_engine.hpp"
+#include "cladon_branch_support.hpp"
 
 #include <unordered_map>
 
 namespace cladon {
 namespace pathml {
 
-inline uint64_t scramble(uint64_t x) {
-    x += 0x9E3779B97F4A7C15ULL;
-    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
-    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
-    return x ^ (x >> 31);
-}
 // The set of taxa behind every directed edge, as the sum of one fixed random number per taxon.
 inline vector<uint64_t> taxa_behind(const Graph& g) {
     vector<uint64_t> set(2 * g.E);
-    for (int d : g.order) set[d] = g.src[d] < g.n ? scramble(g.src[d]) : set[g.child[d][0]] + set[g.child[d][1]];
+    for (int d : g.order) set[d] = g.src[d] < g.n ? scramble((uint64_t)g.src[d] + 0x9E3779B97F4A7C15ULL) : set[g.child[d][0]] + set[g.child[d][1]];
     return set;
 }
 
 template<int S> struct Differences {
     struct Part {
-        typename RatioEngine<S>::Patch patch[2];   // [k]: tree k's version, to be valued inside the other tree
+        typename TreeEngine<S>::Patch patch[2];   // [k]: tree k's version, to be valued inside the other tree
         vector<int> vertex[2], edge[2];            // inside the part, in either tree
         vector<array<int, 2>> border;              // the same edge into the part, in either tree
     };
@@ -68,8 +62,7 @@ template<int S> struct Differences {
             collect(1, graph[1].src[2 * e]);
             collect(0, graph[0].src[part.back().border[0][0] ^ 1]);
         }
-        // Each version as joins in the order in which messages pass towards edge 0 of its tree, and the scales of the same messages for
-        // the other version, which is valued there.
+        // Each version as joins in the order in which messages pass towards edge 0 of its tree.
         for (int k = 0; k < 2; ++k) {
             const Graph& g = graph[k];
             vector<int> slot(2 * E, 0);
@@ -78,17 +71,15 @@ template<int S> struct Differences {
             for (int i = 0; i <= E; ++i) {
                 const int d = g.order[i], v = g.src[d];
                 if (v < g.n || owner[k][v] < 0) continue;
-                auto &own = part[owner[k][v]].patch[k], &other = part[owner[k][v]].patch[1 - k];
+                auto& own = part[owner[k][v]].patch[k];
                 const auto [a, b] = g.child[d];
                 slot[d] = (int)own.join.size();
                 own.join.push_back({{input(a), input(b)}, {length(a), length(b)}});
                 if (twin[k][d] >= 0) own.join.push_back({{~slot[d], twin[k][d ^ 1]}, {0.0f, length(d)}});
                 else if (d == 0) own.join.push_back({{~slot[1], ~slot[0]}, {length(0), 0.0f}});
-                other.scale.push_back(a);
-                other.scale.push_back(b);
-                if (twin[k][d] >= 0 || d == 1) { other.at = d; other.scale.push_back(d); }
             }
         }
+        for (Part& p : part) for (int k = 0; k < 2; ++k) p.patch[k].here = p.vertex[1 - k][0];
     }
 
     // Puts the second tree's version of part k into t, which has the first tree's numbering of vertices and edges.
